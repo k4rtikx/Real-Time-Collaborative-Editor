@@ -13,10 +13,10 @@ TokenBucketRateLimitMiddleware:
 SecurityHeadersMiddleware:
     Adds security headers not covered by Django's built-in middleware.
 """
+
 from __future__ import annotations
 
 import logging
-import os
 import uuid
 
 from django.conf import settings
@@ -90,6 +90,7 @@ class TokenBucketRateLimitMiddleware:
 
         try:
             from core.rate_limiting import TokenBucket, get_redis_client
+
             limiter = TokenBucket(
                 get_redis_client(),
                 capacity=config["capacity"],

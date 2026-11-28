@@ -11,19 +11,21 @@ Design:
     - Updates Redis cache TTL after a successful flush.
     - Never crashes the caller — logs errors and returns False on failure.
 """
+
 from __future__ import annotations
 
 import asyncio
 import logging
 
-from asgiref.sync import sync_to_async
 from django.utils import timezone
+
+from asgiref.sync import sync_to_async
 
 logger = logging.getLogger(__name__)
 
 YDOC_REDIS_KEY = "collabedit:ydoc:{doc_id}"
-YDOC_TTL       = 86400  # 24 hours
-MAX_RETRIES    = 3
+YDOC_TTL = 86400  # 24 hours
+MAX_RETRIES = 3
 
 
 async def flush_to_db(doc_id: int, encoded_state: bytes, redis_client=None) -> bool:
@@ -43,7 +45,9 @@ async def flush_to_db(doc_id: int, encoded_state: bytes, redis_client=None) -> b
             # Run the synchronous DB transaction on the thread pool —
             # this is the correct way to use Django ORM transactions
             # from async code without hitting the "async with atomic()" bug.
-            await sync_to_async(_sync_flush, thread_sensitive=True)(doc_id, encoded_state)
+            await sync_to_async(_sync_flush, thread_sensitive=True)(
+                doc_id, encoded_state
+            )
 
             # Refresh Redis cache (best-effort)
             if redis_client is not None:
@@ -61,22 +65,33 @@ async def flush_to_db(doc_id: int, encoded_state: bytes, redis_client=None) -> b
 
             logger.info(
                 "flush_to_db: succeeded",
-                extra={"doc_id": doc_id, "attempt": attempt + 1, "bytes": len(encoded_state)},
+                extra={
+                    "doc_id": doc_id,
+                    "attempt": attempt + 1,
+                    "bytes": len(encoded_state),
+                },
             )
             return True
 
         except Exception as e:
             from django.db import OperationalError
+
             is_retryable = isinstance(e, OperationalError)
-            backoff = 2 ** attempt  # 1s, 2s, 4s
+            backoff = 2**attempt  # 1s, 2s, 4s
 
             logger.warning(
                 "flush_to_db: %s, %s",
                 type(e).__name__,
-                "will retry" if is_retryable and attempt < MAX_RETRIES - 1 else "giving up",
+                (
+                    "will retry"
+                    if is_retryable and attempt < MAX_RETRIES - 1
+                    else "giving up"
+                ),
                 extra={
-                    "doc_id": doc_id, "attempt": attempt + 1,
-                    "max_retries": MAX_RETRIES, "error": str(e),
+                    "doc_id": doc_id,
+                    "attempt": attempt + 1,
+                    "max_retries": MAX_RETRIES,
+                    "error": str(e),
                 },
             )
             if is_retryable and attempt < MAX_RETRIES - 1:
@@ -98,15 +113,12 @@ def _sync_flush(doc_id: int, encoded_state: bytes) -> None:
     async event loop — this is the safe pattern for atomic() in ASGI.
     """
     from django.db import transaction
+
     from apps.documents.models import Document
 
     with transaction.atomic():
-        document = (
-            Document.objects
-            .select_for_update()
-            .get(id=doc_id)
-        )
-        document.yjs_state  = encoded_state
+        document = Document.objects.select_for_update().get(id=doc_id)
+        document.yjs_state = encoded_state
         document.updated_at = timezone.now()
         document.save(update_fields=["yjs_state", "updated_at"])
 

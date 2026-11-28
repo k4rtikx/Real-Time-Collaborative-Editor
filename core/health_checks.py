@@ -14,6 +14,7 @@ Response body (JSON):
         "redis": "ok" | "error"
     }
 """
+
 from __future__ import annotations
 
 import logging
@@ -41,6 +42,7 @@ def health_check(request):
     # --- Redis ---
     try:
         import redis
+
         redis_url = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379")
         client = redis.Redis.from_url(redis_url, socket_timeout=2.0)
         client.ping()

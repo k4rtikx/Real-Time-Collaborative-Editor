@@ -1,4 +1,5 @@
 """Document admin registration."""
+
 from django.contrib import admin
 
 from .models import Document, DocumentPermission, DocumentRevision
@@ -6,7 +7,15 @@ from .models import Document, DocumentPermission, DocumentRevision
 
 @admin.register(Document)
 class DocumentAdmin(admin.ModelAdmin):
-    list_display = ["id", "title", "owner", "uuid", "is_deleted", "created_at", "updated_at"]
+    list_display = [
+        "id",
+        "title",
+        "owner",
+        "uuid",
+        "is_deleted",
+        "created_at",
+        "updated_at",
+    ]
     list_filter = ["is_deleted", "created_at"]
     search_fields = ["title", "owner__username", "group__name"]
     raw_id_fields = ["owner", "group"]
@@ -14,6 +23,7 @@ class DocumentAdmin(admin.ModelAdmin):
 
     def uuid(self, obj):
         return obj.group.name
+
     uuid.short_description = "UUID"
 
 
@@ -27,7 +37,14 @@ class DocumentPermissionAdmin(admin.ModelAdmin):
 
 @admin.register(DocumentRevision)
 class DocumentRevisionAdmin(admin.ModelAdmin):
-    list_display = ["id", "document", "revision_number", "trigger", "created_by", "created_at"]
+    list_display = [
+        "id",
+        "document",
+        "revision_number",
+        "trigger",
+        "created_by",
+        "created_at",
+    ]
     list_filter = ["trigger"]
     search_fields = ["document__title"]
     raw_id_fields = ["document", "created_by"]

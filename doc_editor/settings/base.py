@@ -2,6 +2,7 @@
 Base settings shared by all environments.
 Do not use this file directly — import from development.py or production.py.
 """
+
 import os
 from pathlib import Path
 
@@ -68,7 +69,10 @@ ROOT_URLCONF = "doc_editor.urls"
 TEMPLATES = [
     {
         "BACKEND": "django.template.backends.django.DjangoTemplates",
-        "DIRS": [BASE_DIR / "frontend" / "templates", BASE_DIR / "documents" / "templates"],
+        "DIRS": [
+            BASE_DIR / "frontend" / "templates",
+            BASE_DIR / "documents" / "templates",
+        ],
         "APP_DIRS": True,
         "OPTIONS": {
             "context_processors": [
@@ -119,7 +123,9 @@ LOGIN_REDIRECT_URL = "/documents/"
 LOGOUT_REDIRECT_URL = "/"
 
 AUTH_PASSWORD_VALIDATORS = [
-    {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
+    {
+        "NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"
+    },
     {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator"},
     {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
     {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},

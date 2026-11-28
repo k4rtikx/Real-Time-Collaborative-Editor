@@ -31,6 +31,7 @@ CRDT:
     Incoming updates are applied with Y.Doc.apply_update() so the
     server always holds a valid merged CRDT state.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -54,32 +55,33 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 MSG_SYNC_STEP1 = 0
 MSG_SYNC_STEP2 = 1
-MSG_UPDATE     = 2
-MSG_AWARENESS  = 3
+MSG_UPDATE = 2
+MSG_AWARENESS = 3
 
-MAX_PAYLOAD_BYTES    = 1_048_576   # 1 MB
-FLUSH_INTERVAL       = 30          # seconds between debounced DB flushes
-AUTO_SNAPSHOT_EVERY  = 100         # Yjs updates between auto-snapshots
-WS_RATE_CAPACITY     = 60.0        # token-bucket capacity per connection
-WS_RATE_REFILL       = 20.0        # tokens/second refill rate
-HEARTBEAT_INTERVAL   = 20          # seconds between presence heartbeats
-PERMISSION_RECHECK   = 60          # seconds between permission re-validation
+MAX_PAYLOAD_BYTES = 1_048_576  # 1 MB
+FLUSH_INTERVAL = 30  # seconds between debounced DB flushes
+AUTO_SNAPSHOT_EVERY = 100  # Yjs updates between auto-snapshots
+WS_RATE_CAPACITY = 60.0  # token-bucket capacity per connection
+WS_RATE_REFILL = 20.0  # tokens/second refill rate
+HEARTBEAT_INTERVAL = 20  # seconds between presence heartbeats
+PERMISSION_RECHECK = 60  # seconds between permission re-validation
 
 YDOC_REDIS_KEY = "collabedit:ydoc:{doc_id}"
-YDOC_TTL       = 86400             # 24 hours
+YDOC_TTL = 86400  # 24 hours
 
 # ---------------------------------------------------------------------------
 # Module-level shared state (per ASGI worker process)
 # ---------------------------------------------------------------------------
 # In a multi-worker deployment the encoded state is loaded from Redis/DB on
 # each worker's first connection so workers stay consistent via Redis.
-_ydocs:       dict[int, bytes]          = {}
-_flush_tasks: dict[int, asyncio.Task]   = {}
+_ydocs: dict[int, bytes] = {}
+_flush_tasks: dict[int, asyncio.Task] = {}
 
 
 def _get_redis():
     """Return an async Redis client (lazy, so settings load first)."""
     import redis.asyncio as aioredis
+
     redis_url = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379")
     return aioredis.Redis.from_url(redis_url, decode_responses=False)
 
@@ -94,11 +96,12 @@ def _apply_update_to_state(current_state: bytes, update: bytes) -> bytes:
     get_update() with no args returns the full state of the Doc.
     """
     import pycrdt
+
     doc = pycrdt.Doc()
     if current_state:
         doc.apply_update(current_state)
     doc.apply_update(update)
-    return bytes(doc.get_update())   # full merged state
+    return bytes(doc.get_update())  # full merged state
 
 
 def _diff_state(current_state: bytes, client_sv: bytes) -> bytes:
@@ -108,6 +111,7 @@ def _diff_state(current_state: bytes, client_sv: bytes) -> bytes:
     get_update(state_vector) returns the diff the client is missing.
     """
     import pycrdt
+
     doc = pycrdt.Doc()
     if current_state:
         doc.apply_update(current_state)
@@ -145,29 +149,33 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         # 3. Load document
         self.document = await self._load_document(self.doc_uuid)
         if self.document is None:
-            logger.warning("WS connect rejected: document not found",
-                           extra={"doc_uuid": self.doc_uuid})
+            logger.warning(
+                "WS connect rejected: document not found",
+                extra={"doc_uuid": self.doc_uuid},
+            )
             await self.close(code=4004)
             return
 
         # 4. Permission check
         self.role = await sync_to_async(self._get_role)(user, self.document)
         if self.role is None:
-            logger.warning("WS connect rejected: no permission",
-                           extra={"doc_uuid": self.doc_uuid, "user_id": user.id})
+            logger.warning(
+                "WS connect rejected: no permission",
+                extra={"doc_uuid": self.doc_uuid, "user_id": user.id},
+            )
             await self.close(code=4003)
             return
 
         # 5. Accept
         await self.accept()
 
-        self.user           = user
-        self.doc_id: int    = self.document.id
-        self.conn_id: str   = str(uuid.uuid4())
+        self.user = user
+        self.doc_id: int = self.document.id
+        self.conn_id: str = str(uuid.uuid4())
         self.room_name: str = str(self.doc_uuid)
-        self._update_count  = 0
-        self._redis         = _get_redis()
-        self._presence      = PresenceManager(self._redis)
+        self._update_count = 0
+        self._redis = _get_redis()
+        self._presence = PresenceManager(self._redis)
         self._last_perm_check = time.monotonic()
 
         # 6. Join channel group
@@ -187,6 +195,7 @@ class DocumentConsumer(AsyncWebsocketConsumer):
 
         # 10. Rate limiter (per-user key, not per-connection, to prevent bypass)
         from core.rate_limiting import TokenBucket, get_redis_client
+
         self._ws_limiter = TokenBucket(
             get_redis_client(),
             capacity=WS_RATE_CAPACITY,
@@ -198,10 +207,15 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         # 11. Start heartbeat task
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
-        logger.info("WS connected", extra={
-            "doc_uuid": self.doc_uuid, "user_id": user.id,
-            "role": self.role, "conn_id": self.conn_id,
-        })
+        logger.info(
+            "WS connected",
+            extra={
+                "doc_uuid": self.doc_uuid,
+                "user_id": user.id,
+                "role": self.role,
+                "conn_id": self.conn_id,
+            },
+        )
 
     # ------------------------------------------------------------------
     # Receive
@@ -210,21 +224,27 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         if bytes_data is not None:
             await self.receive_bytes(bytes_data)
         elif text_data is not None:
-            logger.debug("WS: unexpected text frame ignored", extra={"conn_id": self.conn_id})
+            logger.debug(
+                "WS: unexpected text frame ignored", extra={"conn_id": self.conn_id}
+            )
 
     async def receive_bytes(self, data: bytes):
         # Payload size guard
         if len(data) > MAX_PAYLOAD_BYTES:
-            logger.warning("WS: payload too large — closing",
-                           extra={"conn_id": self.conn_id, "size": len(data)})
+            logger.warning(
+                "WS: payload too large — closing",
+                extra={"conn_id": self.conn_id, "size": len(data)},
+            )
             await self.close(code=4008)
             return
 
         # Rate limit — keyed per user+document to prevent multi-tab bypass
         allowed, retry_after = self._ws_limiter.is_allowed(self._rate_key)
         if not allowed:
-            logger.warning("WS: rate limit exceeded — closing",
-                           extra={"conn_id": self.conn_id, "retry_after": retry_after})
+            logger.warning(
+                "WS: rate limit exceeded — closing",
+                extra={"conn_id": self.conn_id, "retry_after": retry_after},
+            )
             await self.close(code=4029)
             return
 
@@ -232,7 +252,7 @@ class DocumentConsumer(AsyncWebsocketConsumer):
             return
 
         msg_type = data[0]
-        payload  = data[1:]
+        payload = data[1:]
 
         if msg_type == MSG_SYNC_STEP1:
             await self._handle_sync_step1(payload)
@@ -241,8 +261,10 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         elif msg_type == MSG_AWARENESS:
             await self._handle_awareness(payload)
         else:
-            logger.debug("WS: unknown message type ignored",
-                         extra={"conn_id": self.conn_id, "msg_type": msg_type})
+            logger.debug(
+                "WS: unknown message type ignored",
+                extra={"conn_id": self.conn_id, "msg_type": msg_type},
+            )
 
     # ------------------------------------------------------------------
     # Protocol handlers
@@ -258,8 +280,10 @@ class DocumentConsumer(AsyncWebsocketConsumer):
                 None, _diff_state, current, client_sv
             )
         except Exception as exc:
-            logger.warning("WS: state diff failed, sending full state",
-                           extra={"doc_id": self.doc_id, "error": str(exc)})
+            logger.warning(
+                "WS: state diff failed, sending full state",
+                extra={"doc_id": self.doc_id, "error": str(exc)},
+            )
             diff = current
         response = bytes([MSG_SYNC_STEP2]) + diff
         await self.send(bytes_data=response)
@@ -270,8 +294,10 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         broadcast to peers, cache in Redis, schedule DB flush.
         """
         if self.role == "viewer":
-            logger.warning("WS: viewer attempted update — closing",
-                           extra={"conn_id": self.conn_id, "user_id": self.user.id})
+            logger.warning(
+                "WS: viewer attempted update — closing",
+                extra={"conn_id": self.conn_id, "user_id": self.user.id},
+            )
             await self.close(code=4003)
             return
 
@@ -281,8 +307,10 @@ class DocumentConsumer(AsyncWebsocketConsumer):
             self._last_perm_check = now
             new_role = await sync_to_async(self._get_role)(self.user, self.document)
             if new_role is None:
-                logger.info("WS: permission revoked — closing",
-                            extra={"conn_id": self.conn_id, "user_id": self.user.id})
+                logger.info(
+                    "WS: permission revoked — closing",
+                    extra={"conn_id": self.conn_id, "user_id": self.user.id},
+                )
                 await self.close(code=4003)
                 return
             self.role = new_role
@@ -294,8 +322,11 @@ class DocumentConsumer(AsyncWebsocketConsumer):
                 None, _apply_update_to_state, current, update
             )
         except Exception as exc:
-            logger.error("WS: CRDT merge failed — dropping update",
-                         extra={"doc_id": self.doc_id, "error": str(exc)}, exc_info=True)
+            logger.error(
+                "WS: CRDT merge failed — dropping update",
+                extra={"doc_id": self.doc_id, "error": str(exc)},
+                exc_info=True,
+            )
             return
         _ydocs[self.doc_id] = new_state
         # ──────────────────────────────────────────────────────────────────
@@ -305,8 +336,10 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         try:
             await self._redis.set(redis_key, new_state, ex=YDOC_TTL)
         except Exception as e:
-            logger.warning("WS: Redis cache update failed",
-                           extra={"doc_id": self.doc_id, "error": str(e)})
+            logger.warning(
+                "WS: Redis cache update failed",
+                extra={"doc_id": self.doc_id, "error": str(e)},
+            )
 
         # Broadcast raw update to peers (they apply it on their own Y.Doc)
         await self.channel_layer.group_send(
@@ -348,10 +381,14 @@ class DocumentConsumer(AsyncWebsocketConsumer):
 
     async def presence_update(self, event):
         """Push updated presence list as a JSON text frame."""
-        await self.send(text_data=json.dumps({
-            "type": "presence",
-            "users": event["users"],
-        }))
+        await self.send(
+            text_data=json.dumps(
+                {
+                    "type": "presence",
+                    "users": event["users"],
+                }
+            )
+        )
 
     async def permission_revoked(self, event):
         """Server-initiated permission revocation for this connection."""
@@ -388,11 +425,16 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         await self._broadcast_presence()
         await self.channel_layer.group_discard(self.room_name, self.channel_name)
 
-        logger.info("WS disconnected", extra={
-            "doc_uuid": self.doc_uuid, "user_id": getattr(self.user, "id", None),
-            "conn_id": self.conn_id, "close_code": close_code,
-            "remaining_connections": remaining,
-        })
+        logger.info(
+            "WS disconnected",
+            extra={
+                "doc_uuid": self.doc_uuid,
+                "user_id": getattr(self.user, "id", None),
+                "conn_id": self.conn_id,
+                "close_code": close_code,
+                "remaining_connections": remaining,
+            },
+        )
 
     # ------------------------------------------------------------------
     # Helpers
@@ -459,18 +501,25 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         try:
             from apps.documents.models import Document
             from apps.documents.services import create_revision
+
             document = await sync_to_async(Document.objects.get)(id=self.doc_id)
-            await sync_to_async(create_revision)(document, created_by=self.user, trigger="auto")
+            await sync_to_async(create_revision)(
+                document, created_by=self.user, trigger="auto"
+            )
         except Exception as e:
-            logger.warning("WS: auto-snapshot failed (non-critical)",
-                           extra={"doc_id": self.doc_id, "error": str(e)})
+            logger.warning(
+                "WS: auto-snapshot failed (non-critical)",
+                extra={"doc_id": self.doc_id, "error": str(e)},
+            )
 
     @staticmethod
     async def _load_document(doc_uuid: str):
         from apps.documents.selectors import get_document_by_uuid
+
         return await sync_to_async(get_document_by_uuid)(doc_uuid)
 
     @staticmethod
     def _get_role(user, document) -> Optional[str]:
         from apps.documents.permissions import get_user_role
+
         return get_user_role(user, document)

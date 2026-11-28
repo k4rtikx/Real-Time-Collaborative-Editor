@@ -4,6 +4,7 @@ Document service layer — business logic for document operations.
 Services orchestrate database writes, enforce business rules,
 and emit audit events. They must not contain presentation logic.
 """
+
 from __future__ import annotations
 
 import logging
@@ -13,6 +14,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.audit.services import log_event
+
 from .models import Document, DocumentPermission, DocumentRevision
 
 if TYPE_CHECKING:
@@ -31,6 +33,7 @@ def create_document(owner, title: str = "Untitled document") -> Document:
     Returns the created Document.
     """
     import uuid as _uuid
+
     from .models import Group
 
     with transaction.atomic():
@@ -52,7 +55,9 @@ def create_document(owner, title: str = "Untitled document") -> Document:
     return document
 
 
-def share_document(owner, document: Document, target_user, role: str, request=None) -> DocumentPermission:
+def share_document(
+    owner, document: Document, target_user, role: str, request=None
+) -> DocumentPermission:
     """
     Grant `target_user` the specified `role` on `document`.
 
@@ -94,7 +99,10 @@ def share_document(owner, document: Document, target_user, role: str, request=No
         metadata={"role": role},
         ip_address=_get_ip(request),
     )
-    logger.info(action, extra={"doc_id": document.id, "target_user_id": target_user.id, "role": role})
+    logger.info(
+        action,
+        extra={"doc_id": document.id, "target_user_id": target_user.id, "role": role},
+    )
     return perm
 
 
@@ -125,7 +133,10 @@ def revoke_permission(owner, document: Document, target_user, request=None) -> N
             target_user=target_user,
             ip_address=_get_ip(request),
         )
-        logger.info("permission.revoked", extra={"doc_id": document.id, "target_user_id": target_user.id})
+        logger.info(
+            "permission.revoked",
+            extra={"doc_id": document.id, "target_user_id": target_user.id},
+        )
 
 
 def soft_delete_document(owner, document: Document, request=None) -> None:
@@ -153,7 +164,9 @@ def soft_delete_document(owner, document: Document, request=None) -> None:
     logger.info("Document soft-deleted", extra={"doc_id": document.id})
 
 
-def create_revision(document: Document, created_by, trigger: str = "manual") -> DocumentRevision:
+def create_revision(
+    document: Document, created_by, trigger: str = "manual"
+) -> DocumentRevision:
     """
     Create a point-in-time snapshot of the document.
 
@@ -184,7 +197,9 @@ def create_revision(document: Document, created_by, trigger: str = "manual") -> 
     return revision
 
 
-def restore_revision(owner, document: Document, revision: DocumentRevision, request=None) -> Document:
+def restore_revision(
+    owner, document: Document, revision: DocumentRevision, request=None
+) -> Document:
     """
     Restore a document to a previous revision.
 

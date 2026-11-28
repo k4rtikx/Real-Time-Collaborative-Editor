@@ -1,4 +1,5 @@
 """Audit event service — log security-relevant application events."""
+
 from __future__ import annotations
 
 import logging

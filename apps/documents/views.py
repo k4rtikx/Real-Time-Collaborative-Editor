@@ -12,6 +12,7 @@ URL name conventions (must match urls.py):
   documents:restore_revision  POST /documents/<uuid>/revisions/<int>/restore/
   documents:update_title      POST /documents/<uuid>/title/
 """
+
 import json
 import logging
 
@@ -30,11 +31,7 @@ from .permissions import (
     has_owner_permission,
     has_view_permission,
 )
-from .selectors import (
-    get_document_by_uuid,
-    get_revisions_for_document,
-    list_user_documents,
-)
+from .selectors import get_document_by_uuid, get_revisions_for_document
 from .services import (
     create_document,
     create_revision,
@@ -52,6 +49,7 @@ logger = logging.getLogger(__name__)
 # Document list / create
 # ---------------------------------------------------------------------------
 
+
 @login_required
 def document_list(request):
     """List all documents the user owns or has access to."""
@@ -66,10 +64,14 @@ def document_list(request):
         .filter(user=user, document__is_deleted=False)
         .order_by("-document__updated_at")
     )
-    return render(request, "documents/list.html", {
-        "owned_documents": owned,
-        "shared_documents": shared,
-    })
+    return render(
+        request,
+        "documents/list.html",
+        {
+            "owned_documents": owned,
+            "shared_documents": shared,
+        },
+    )
 
 
 @login_required
@@ -85,6 +87,7 @@ def document_create(request):
 # Document detail (editor)
 # ---------------------------------------------------------------------------
 
+
 @login_required
 def document_detail(request, doc_uuid: str):
     """Render the collaborative editor for an accessible document."""
@@ -96,20 +99,27 @@ def document_detail(request, doc_uuid: str):
         return render(request, "documents/403.html", {"document": document}, status=403)
 
     role = get_user_role(request.user, document)
-    permissions = DocumentPermission.objects.select_related("user").filter(document=document)
+    permissions = DocumentPermission.objects.select_related("user").filter(
+        document=document
+    )
 
-    return render(request, "documents/editor.html", {
-        "document": document,
-        "group_name": doc_uuid,
-        "role": role,
-        "can_edit": role in ("owner", "editor"),
-        "permissions": permissions,
-    })
+    return render(
+        request,
+        "documents/editor.html",
+        {
+            "document": document,
+            "group_name": doc_uuid,
+            "role": role,
+            "can_edit": role in ("owner", "editor"),
+            "permissions": permissions,
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
 # Title update (AJAX)
 # ---------------------------------------------------------------------------
+
 
 @login_required
 @require_http_methods(["POST"])
@@ -133,6 +143,7 @@ def title_update(request, doc_uuid: str):
 # ---------------------------------------------------------------------------
 # Permission management
 # ---------------------------------------------------------------------------
+
 
 @login_required
 @require_http_methods(["POST"])
@@ -182,18 +193,23 @@ def permission_delete(request, doc_uuid: str, username: str):
 # Revisions
 # ---------------------------------------------------------------------------
 
+
 @login_required
 def revision_list(request, doc_uuid: str):
     """List revisions for a document."""
     document = _get_accessible_document_or_error(request, doc_uuid)
     role = get_user_role(request.user, document)
     revisions = get_revisions_for_document(document)
-    return render(request, "documents/revisions.html", {
-        "document": document,
-        "revisions": revisions,
-        "role": role,
-        "auto_snapshot_every": 100,
-    })
+    return render(
+        request,
+        "documents/revisions.html",
+        {
+            "document": document,
+            "revisions": revisions,
+            "role": role,
+            "auto_snapshot_every": 100,
+        },
+    )
 
 
 @login_required
@@ -228,6 +244,7 @@ def revision_restore(request, doc_uuid: str, revision_number: int):
 # Document delete
 # ---------------------------------------------------------------------------
 
+
 @login_required
 @require_http_methods(["POST"])
 def document_delete(request, doc_uuid: str):
@@ -241,6 +258,7 @@ def document_delete(request, doc_uuid: str):
 # ---------------------------------------------------------------------------
 # Private helpers
 # ---------------------------------------------------------------------------
+
 
 def _get_owned_document_or_error(request, doc_uuid: str) -> Document:
     document = get_document_by_uuid(doc_uuid)

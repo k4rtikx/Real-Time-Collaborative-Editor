@@ -5,6 +5,7 @@ These functions are the single source of truth for access control.
 Views, consumers, and services must use these functions — no ad-hoc
 permission checks anywhere else in the codebase.
 """
+
 from __future__ import annotations
 
 import logging
@@ -12,6 +13,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from django.contrib.auth import get_user_model
+
     from .models import Document
 
     User = get_user_model()

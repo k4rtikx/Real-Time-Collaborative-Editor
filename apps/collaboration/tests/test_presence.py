@@ -3,13 +3,13 @@ Presence manager tests.
 
 Uses fakeredis for in-memory Redis simulation — no live Redis required.
 """
-import time
 
 import pytest
 import pytest_asyncio
 
 try:
     import fakeredis.aioredis as fake_aioredis
+
     HAS_FAKEREDIS = True
 except ImportError:
     HAS_FAKEREDIS = False
@@ -30,16 +30,20 @@ async def redis():
 @pytest_asyncio.fixture
 async def presence(redis):
     from apps.collaboration.presence import PresenceManager
+
     return PresenceManager(redis)
 
 
 def _make_user(user_id, username):
-    return type("User", (), {"id": user_id, "username": username, "is_authenticated": True})()
+    return type(
+        "User", (), {"id": user_id, "username": username, "is_authenticated": True}
+    )()
 
 
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.asyncio
 async def test_add_connection_returns_count(presence):

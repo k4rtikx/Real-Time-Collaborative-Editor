@@ -1,4 +1,5 @@
 """Account registration and authentication forms."""
+
 from django import forms
 from django.contrib.auth import get_user_model
 from django.contrib.auth.forms import AuthenticationForm, UserCreationForm
@@ -15,14 +16,18 @@ class RegistrationForm(UserCreationForm):
     email = forms.EmailField(
         required=False,
         help_text="Optional.",
-        widget=forms.EmailInput(attrs={"class": "form-control", "placeholder": "you@example.com"}),
+        widget=forms.EmailInput(
+            attrs={"class": "form-control", "placeholder": "you@example.com"}
+        ),
     )
 
     class Meta:
         model = User
         fields = ("username", "email", "password1", "password2")
         widgets = {
-            "username": forms.TextInput(attrs={"class": "form-control", "autofocus": True}),
+            "username": forms.TextInput(
+                attrs={"class": "form-control", "autofocus": True}
+            ),
         }
 
     def __init__(self, *args, **kwargs):
@@ -36,7 +41,9 @@ class RegistrationForm(UserCreationForm):
     def clean_email(self) -> str:
         email = self.cleaned_data.get("email", "").lower().strip()
         if email and User.objects.filter(email=email).exists():
-            raise forms.ValidationError("An account with this email address already exists.")
+            raise forms.ValidationError(
+                "An account with this email address already exists."
+            )
         return email
 
     def save(self, commit: bool = True) -> User:
@@ -57,11 +64,15 @@ class LoginForm(AuthenticationForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields["username"].widget.attrs.update({
-            "class": "form-control",
-            "autofocus": True,
-        })
-        self.fields["password"].widget.attrs.update({
-            "class": "form-control",
-            "autocomplete": "current-password",
-        })
+        self.fields["username"].widget.attrs.update(
+            {
+                "class": "form-control",
+                "autofocus": True,
+            }
+        )
+        self.fields["password"].widget.attrs.update(
+            {
+                "class": "form-control",
+                "autocomplete": "current-password",
+            }
+        )

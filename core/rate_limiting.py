@@ -12,6 +12,7 @@ Fail-open: If Redis is unavailable, is_allowed() returns (True, 0.0) and
 logs a warning. This prevents a Redis outage from making the application
 appear down to legitimate users.
 """
+
 from __future__ import annotations
 
 import logging
@@ -116,13 +117,21 @@ class TokenBucket:
         except redis.ConnectionError as e:
             logger.warning(
                 "TokenBucket: Redis unavailable — allowing request (fail-open)",
-                extra={"key_prefix": self._key_prefix, "identifier": identifier, "error": str(e)},
+                extra={
+                    "key_prefix": self._key_prefix,
+                    "identifier": identifier,
+                    "error": str(e),
+                },
             )
             return True, 0.0
         except Exception as e:
             logger.error(
                 "TokenBucket: unexpected error — allowing request (fail-open)",
-                extra={"key_prefix": self._key_prefix, "identifier": identifier, "error": str(e)},
+                extra={
+                    "key_prefix": self._key_prefix,
+                    "identifier": identifier,
+                    "error": str(e),
+                },
                 exc_info=True,
             )
             return True, 0.0

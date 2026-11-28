@@ -8,6 +8,7 @@ Extends development settings with:
   - Faster password hasher (MD5) for speed
   - No logging noise
 """
+
 from .development import *  # noqa: F401, F403
 
 # ---------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 """
 Unit and integration tests for the accounts app.
 """
+
 from django.contrib.auth import get_user_model
 from django.test import Client, TestCase
 from django.urls import reverse
@@ -62,7 +63,9 @@ class LoginViewTest(TestCase):
     """Test user login."""
 
     def setUp(self):
-        self.user = User.objects.create_user("loginuser", "login@example.com", "testpassword123")
+        self.user = User.objects.create_user(
+            "loginuser", "login@example.com", "testpassword123"
+        )
 
     def test_valid_login(self):
         """Valid credentials log the user in."""
@@ -94,7 +97,9 @@ class LogoutViewTest(TestCase):
     """Test user logout."""
 
     def setUp(self):
-        self.user = User.objects.create_user("logoutuser", "logout@example.com", "testpassword123")
+        self.user = User.objects.create_user(
+            "logoutuser", "logout@example.com", "testpassword123"
+        )
 
     def test_logout_destroys_session(self):
         """POST to logout destroys session and redirects."""

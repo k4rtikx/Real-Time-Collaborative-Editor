@@ -15,6 +15,7 @@ Design notes:
     - get_active_users() deduplicates by user_id before returning.
     - Stale entries (crashed connections) are cleaned by TTL and cleanup_stale().
 """
+
 from __future__ import annotations
 
 import logging
@@ -76,7 +77,12 @@ class PresenceManager:
         count = await self._redis.zcard(presence_key)
         logger.debug(
             "Presence: connection added",
-            extra={"doc_id": doc_id, "conn_id": conn_id, "user": user.username, "count": count},
+            extra={
+                "doc_id": doc_id,
+                "conn_id": conn_id,
+                "user": user.username,
+                "count": count,
+            },
         )
         return count
 
@@ -113,12 +119,18 @@ class PresenceManager:
 
         users: list[dict] = []
         for conn_id_bytes in conn_ids:
-            conn_id = conn_id_bytes.decode() if isinstance(conn_id_bytes, bytes) else conn_id_bytes
+            conn_id = (
+                conn_id_bytes.decode()
+                if isinstance(conn_id_bytes, bytes)
+                else conn_id_bytes
+            )
             data_key = PRESENCE_DATA_KEY.format(doc_id=doc_id, conn_id=conn_id)
             data = await self._redis.hgetall(data_key)
             if data:
                 decoded = {
-                    k.decode() if isinstance(k, bytes) else k: v.decode() if isinstance(v, bytes) else v
+                    k.decode() if isinstance(k, bytes) else k: (
+                        v.decode() if isinstance(v, bytes) else v
+                    )
                     for k, v in data.items()
                 }
                 decoded["conn_id"] = conn_id
@@ -151,7 +163,11 @@ class PresenceManager:
 
         async with self._redis.pipeline() as pipe:
             for conn_id_bytes in stale_conn_ids:
-                conn_id = conn_id_bytes.decode() if isinstance(conn_id_bytes, bytes) else conn_id_bytes
+                conn_id = (
+                    conn_id_bytes.decode()
+                    if isinstance(conn_id_bytes, bytes)
+                    else conn_id_bytes
+                )
                 pipe.zrem(presence_key, conn_id)
                 pipe.delete(PRESENCE_DATA_KEY.format(doc_id=doc_id, conn_id=conn_id))
             await pipe.execute()
@@ -168,6 +184,8 @@ class PresenceManager:
         now = time.time()
         presence_key = PRESENCE_KEY.format(doc_id=doc_id)
         async with self._redis.pipeline() as pipe:
-            pipe.zadd(presence_key, {conn_id: now}, xx=True)  # update score only if exists
+            pipe.zadd(
+                presence_key, {conn_id: now}, xx=True
+            )  # update score only if exists
             pipe.expire(data_key, PRESENCE_TTL)
             await pipe.execute()

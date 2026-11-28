@@ -1,5 +1,7 @@
 """Production settings — hardened security, structured logging."""
+
 import os
+
 from .base import *  # noqa: F401, F403
 
 DEBUG = False
@@ -47,7 +49,11 @@ LOGGING = {
     },
     "loggers": {
         "django": {"handlers": ["console"], "level": "WARNING", "propagate": False},
-        "django.security": {"handlers": ["console"], "level": "ERROR", "propagate": False},
+        "django.security": {
+            "handlers": ["console"],
+            "level": "ERROR",
+            "propagate": False,
+        },
         "apps": {"handlers": ["console"], "level": "INFO", "propagate": False},
         "core": {"handlers": ["console"], "level": "INFO", "propagate": False},
     },

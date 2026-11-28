@@ -1,4 +1,5 @@
 """Audit event model — append-only."""
+
 from django.conf import settings
 from django.db import models
 
@@ -35,7 +36,9 @@ class AuditEvent(models.Model):
         ordering = ["-created_at"]
         indexes = [
             models.Index(fields=["actor", "-created_at"], name="audit_actor_time_idx"),
-            models.Index(fields=["event_type", "-created_at"], name="audit_type_time_idx"),
+            models.Index(
+                fields=["event_type", "-created_at"], name="audit_type_time_idx"
+            ),
         ]
 
     def __str__(self) -> str:

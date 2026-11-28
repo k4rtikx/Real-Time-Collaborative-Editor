@@ -1,4 +1,5 @@
 """Account service layer — business logic for user operations."""
+
 import logging
 from typing import Optional
 

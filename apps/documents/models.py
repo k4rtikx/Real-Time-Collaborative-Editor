@@ -7,7 +7,6 @@ Migration history:
   0003_document_v2 — adds title, owner, yjs_state, soft-delete, created_at to Document
   0004_permissions_revisions — DocumentPermission, DocumentRevision
 """
-import uuid
 
 from django.conf import settings
 from django.db import models
@@ -18,6 +17,7 @@ class Group(models.Model):
     Legacy room-identifier model — preserved for FK continuity.
     Group.name == document UUID (str).
     """
+
     name = models.CharField(max_length=255, unique=True)
 
     class Meta:
@@ -158,7 +158,9 @@ class DocumentRevision(models.Model):
         db_table = "documents_documentrevision"
         unique_together = [("document", "revision_number")]
         indexes = [
-            models.Index(fields=["document", "-revision_number"], name="rev_doc_num_idx"),
+            models.Index(
+                fields=["document", "-revision_number"], name="rev_doc_num_idx"
+            ),
             models.Index(fields=["document", "-created_at"], name="rev_doc_time_idx"),
         ]
         ordering = ["-revision_number"]

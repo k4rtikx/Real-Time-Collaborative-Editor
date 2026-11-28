@@ -1,4 +1,5 @@
 """WebSocket URL patterns for the collaboration app."""
+
 from django.urls import path
 
 from .consumers import DocumentConsumer

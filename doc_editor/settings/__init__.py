@@ -6,6 +6,7 @@ Validates required environment variables at startup.
 load_dotenv() is called HERE (before the validation check) so that .env
 values are available even if they were not set in the shell environment.
 """
+
 import os
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ from pathlib import Path
 _ENV_FILE = Path(__file__).resolve().parent.parent.parent / ".env"
 try:
     from dotenv import load_dotenv
+
     load_dotenv(dotenv_path=_ENV_FILE, override=False)
 except ImportError:
     pass  # python-dotenv not installed; rely on shell env vars

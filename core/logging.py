@@ -8,13 +8,13 @@ Produces one JSON object per log record with consistent fields:
 Sensitive fields (password, token, secret, key, authorization)
 are automatically masked to prevent credential leakage in logs.
 """
+
 from __future__ import annotations
 
 import json
 import logging
 import traceback
 from datetime import datetime, timezone
-
 
 _SENSITIVE_KEYS = frozenset(
     {"password", "token", "secret", "key", "authorization", "database_url", "redis_url"}
@@ -39,7 +39,9 @@ class JsonFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         log_entry: dict = {
-            "timestamp": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
+            "timestamp": datetime.fromtimestamp(
+                record.created, tz=timezone.utc
+            ).isoformat(),
             "level": record.levelname,
             "logger": record.name,
             "message": record.getMessage(),
@@ -48,10 +50,27 @@ class JsonFormatter(logging.Formatter):
         # Include extra fields (passed via `extra={}` in logging calls)
         for key, value in record.__dict__.items():
             if key not in {
-                "name", "msg", "args", "levelname", "levelno", "pathname",
-                "filename", "module", "exc_info", "exc_text", "stack_info",
-                "lineno", "funcName", "created", "msecs", "relativeCreated",
-                "thread", "threadName", "processName", "process", "message",
+                "name",
+                "msg",
+                "args",
+                "levelname",
+                "levelno",
+                "pathname",
+                "filename",
+                "module",
+                "exc_info",
+                "exc_text",
+                "stack_info",
+                "lineno",
+                "funcName",
+                "created",
+                "msecs",
+                "relativeCreated",
+                "thread",
+                "threadName",
+                "processName",
+                "process",
+                "message",
                 "taskName",
             }:
                 log_entry[key] = value

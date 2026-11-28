@@ -5,6 +5,7 @@ Wraps WebSocket connections with:
   1. AllowedHostsOriginValidator — rejects cross-origin WebSocket connections.
   2. AuthMiddlewareStack — resolves Django session to scope["user"].
 """
+
 import os
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "doc_editor.settings.development")
@@ -23,9 +24,7 @@ application = ProtocolTypeRouter(
     {
         "http": django_asgi_app,
         "websocket": AllowedHostsOriginValidator(
-            AuthMiddlewareStack(
-                URLRouter(websocket_urlpatterns)
-            )
+            AuthMiddlewareStack(URLRouter(websocket_urlpatterns))
         ),
     }
 )

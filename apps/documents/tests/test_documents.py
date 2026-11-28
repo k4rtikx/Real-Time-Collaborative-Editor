@@ -1,13 +1,13 @@
 """
 Unit tests for document permissions, services, and views.
 """
+
 from django.contrib.auth import get_user_model
 from django.test import Client, TestCase
-from django.urls import reverse
 
-from apps.documents.models import Document, DocumentPermission
+from apps.documents.models import DocumentPermission
 from apps.documents.permissions import get_user_role, has_edit_permission, has_view_permission
-from apps.documents.services import create_document, share_document, revoke_permission
+from apps.documents.services import create_document, revoke_permission, share_document
 
 User = get_user_model()
 
@@ -16,10 +16,18 @@ class DocumentPermissionsTest(TestCase):
     """Test permission resolution functions."""
 
     def setUp(self):
-        self.owner = User.objects.create_user("owner", "owner@example.com", "password123")
-        self.editor = User.objects.create_user("editor", "editor@example.com", "password123")
-        self.viewer = User.objects.create_user("viewer", "viewer@example.com", "password123")
-        self.stranger = User.objects.create_user("stranger", "stranger@example.com", "password123")
+        self.owner = User.objects.create_user(
+            "owner", "owner@example.com", "password123"
+        )
+        self.editor = User.objects.create_user(
+            "editor", "editor@example.com", "password123"
+        )
+        self.viewer = User.objects.create_user(
+            "viewer", "viewer@example.com", "password123"
+        )
+        self.stranger = User.objects.create_user(
+            "stranger", "stranger@example.com", "password123"
+        )
         self.document = create_document(self.owner, title="Test Doc")
         share_document(self.owner, self.document, self.editor, "editor")
         share_document(self.owner, self.document, self.viewer, "viewer")
@@ -53,8 +61,12 @@ class DocumentServiceTest(TestCase):
     """Test document service functions."""
 
     def setUp(self):
-        self.owner = User.objects.create_user("sowner", "sowner@example.com", "password123")
-        self.other = User.objects.create_user("sother", "sother@example.com", "password123")
+        self.owner = User.objects.create_user(
+            "sowner", "sowner@example.com", "password123"
+        )
+        self.other = User.objects.create_user(
+            "sother", "sother@example.com", "password123"
+        )
         self.document = create_document(self.owner, "Service Test Doc")
 
     def test_create_document_sets_owner(self):
@@ -97,8 +109,12 @@ class DocumentViewAuthTest(TestCase):
     """Test that views enforce authentication and authorization."""
 
     def setUp(self):
-        self.owner = User.objects.create_user("vowner", "vowner@example.com", "password123")
-        self.stranger = User.objects.create_user("vstranger", "vstranger@example.com", "password123")
+        self.owner = User.objects.create_user(
+            "vowner", "vowner@example.com", "password123"
+        )
+        self.stranger = User.objects.create_user(
+            "vstranger", "vstranger@example.com", "password123"
+        )
         self.document = create_document(self.owner, "View Test Doc")
 
     def test_unauthenticated_redirected(self):

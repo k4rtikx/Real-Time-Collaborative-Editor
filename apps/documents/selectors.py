@@ -4,6 +4,7 @@ Document selectors — read-only database queries.
 Selectors are pure functions that query the database and return
 QuerySets or model instances. They contain no business logic.
 """
+
 from __future__ import annotations
 
 import logging
@@ -11,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from django.db.models import Q, QuerySet
 
-from .models import Document, DocumentPermission, DocumentRevision
+from .models import Document, DocumentRevision
 
 if TYPE_CHECKING:
     from django.contrib.auth import get_user_model
@@ -44,6 +45,7 @@ def get_document_for_user(doc_uuid: str, user) -> Document | None:
         return None
 
     from .permissions import has_view_permission
+
     if not has_view_permission(user, document):
         return None
 
