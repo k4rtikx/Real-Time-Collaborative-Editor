@@ -1,12 +1,14 @@
 """
-Async document persistence — flush Yjs state to PostgreSQL.
+Async document persistence — flush Yjs merged state to PostgreSQL.
 
 Design:
     - Called by DocumentConsumer on a debounced 30-second timer.
-    - Called immediately when the last WebSocket connection to a document disconnects.
-    - Uses select_for_update() to prevent concurrent flush races.
+    - Called immediately when the last WebSocket connection disconnects.
+    - Uses select_for_update() inside a *synchronous* transaction wrapped
+      with sync_to_async — Django's async ORM does not support atomic()
+      context-manager natively in all versions.
     - Retries up to 3 times on OperationalError with exponential backoff.
-    - Updates the Redis cache TTL after a successful flush.
+    - Updates Redis cache TTL after a successful flush.
     - Never crashes the caller — logs errors and returns False on failure.
 """
 from __future__ import annotations
@@ -14,14 +16,14 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from django.db import OperationalError, transaction
+from asgiref.sync import sync_to_async
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
 YDOC_REDIS_KEY = "collabedit:ydoc:{doc_id}"
-YDOC_TTL = 86400  # 24 hours
-MAX_RETRIES = 3
+YDOC_TTL       = 86400  # 24 hours
+MAX_RETRIES    = 3
 
 
 async def flush_to_db(doc_id: int, encoded_state: bytes, redis_client=None) -> bool:
@@ -29,18 +31,21 @@ async def flush_to_db(doc_id: int, encoded_state: bytes, redis_client=None) -> b
     Write the Yjs encoded document state to PostgreSQL.
 
     Args:
-        doc_id: The Document primary key.
-        encoded_state: The Yjs encoded state as bytes.
-        redis_client: Optional async Redis client for cache update.
+        doc_id:        The Document primary key.
+        encoded_state: The Yjs merged state as bytes (from pycrdt Doc.get_update()).
+        redis_client:  Optional async Redis client for cache refresh.
 
     Returns:
         True if the flush succeeded, False if all retries were exhausted.
     """
     for attempt in range(MAX_RETRIES):
         try:
-            await _do_flush(doc_id, encoded_state)
+            # Run the synchronous DB transaction on the thread pool —
+            # this is the correct way to use Django ORM transactions
+            # from async code without hitting the "async with atomic()" bug.
+            await sync_to_async(_sync_flush, thread_sensitive=True)(doc_id, encoded_state)
 
-            # Update Redis cache TTL on success
+            # Refresh Redis cache (best-effort)
             if redis_client is not None:
                 try:
                     await redis_client.set(
@@ -49,7 +54,6 @@ async def flush_to_db(doc_id: int, encoded_state: bytes, redis_client=None) -> b
                         ex=YDOC_TTL,
                     )
                 except Exception as redis_err:
-                    # Redis failure after successful DB write is not critical
                     logger.warning(
                         "flush_to_db: Redis cache update failed (non-critical)",
                         extra={"doc_id": doc_id, "error": str(redis_err)},
@@ -61,28 +65,24 @@ async def flush_to_db(doc_id: int, encoded_state: bytes, redis_client=None) -> b
             )
             return True
 
-        except OperationalError as e:
+        except Exception as e:
+            from django.db import OperationalError
+            is_retryable = isinstance(e, OperationalError)
             backoff = 2 ** attempt  # 1s, 2s, 4s
+
             logger.warning(
-                "flush_to_db: OperationalError, will retry",
+                "flush_to_db: %s, %s",
+                type(e).__name__,
+                "will retry" if is_retryable and attempt < MAX_RETRIES - 1 else "giving up",
                 extra={
-                    "doc_id": doc_id,
-                    "attempt": attempt + 1,
-                    "max_retries": MAX_RETRIES,
-                    "backoff_seconds": backoff,
-                    "error": str(e),
+                    "doc_id": doc_id, "attempt": attempt + 1,
+                    "max_retries": MAX_RETRIES, "error": str(e),
                 },
             )
-            if attempt < MAX_RETRIES - 1:
+            if is_retryable and attempt < MAX_RETRIES - 1:
                 await asyncio.sleep(backoff)
-
-        except Exception as e:
-            logger.error(
-                "flush_to_db: unexpected error",
-                extra={"doc_id": doc_id, "attempt": attempt + 1, "error": str(e)},
-                exc_info=True,
-            )
-            break  # Don't retry on unexpected errors
+            else:
+                break
 
     logger.error(
         "flush_to_db: failed after all retries",
@@ -91,22 +91,30 @@ async def flush_to_db(doc_id: int, encoded_state: bytes, redis_client=None) -> b
     return False
 
 
-async def _do_flush(doc_id: int, encoded_state: bytes) -> None:
-    """Execute the actual database write inside a transaction."""
+def _sync_flush(doc_id: int, encoded_state: bytes) -> None:
+    """
+    Synchronous DB write inside a proper Django transaction.
+    Called via sync_to_async so it runs on the thread pool, not the
+    async event loop — this is the safe pattern for atomic() in ASGI.
+    """
+    from django.db import transaction
     from apps.documents.models import Document
 
-    async with transaction.atomic():
-        document = await Document.objects.select_for_update().aget(id=doc_id)
-        document.yjs_state = encoded_state
+    with transaction.atomic():
+        document = (
+            Document.objects
+            .select_for_update()
+            .get(id=doc_id)
+        )
+        document.yjs_state  = encoded_state
         document.updated_at = timezone.now()
-        await document.asave(update_fields=["yjs_state", "updated_at"])
+        document.save(update_fields=["yjs_state", "updated_at"])
 
 
 async def load_from_db(doc_id: int) -> bytes | None:
     """
     Load the Yjs encoded state from PostgreSQL.
-
-    Returns None if the document does not exist or has no saved state.
+    Returns None if the document doesn't exist or has no saved state.
     """
     from apps.documents.models import Document
 

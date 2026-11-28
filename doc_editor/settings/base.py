@@ -68,7 +68,7 @@ ROOT_URLCONF = "doc_editor.urls"
 TEMPLATES = [
     {
         "BACKEND": "django.template.backends.django.DjangoTemplates",
-        "DIRS": [BASE_DIR / "frontend" / "templates"],
+        "DIRS": [BASE_DIR / "frontend" / "templates", BASE_DIR / "documents" / "templates"],
         "APP_DIRS": True,
         "OPTIONS": {
             "context_processors": [

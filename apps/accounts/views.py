@@ -42,6 +42,10 @@ def login_view(request):
             user = form.get_user()
             login(request, user)
             next_url = request.GET.get("next", "/documents/")
+            # Prevent open redirect: only allow relative paths on this host
+            from django.utils.http import url_has_allowed_host_and_scheme
+            if not url_has_allowed_host_and_scheme(next_url, allowed_hosts={request.get_host()}):
+                next_url = "/documents/"
             logger.info("User logged in", extra={"user_id": user.id})
             return redirect(next_url)
         else:
