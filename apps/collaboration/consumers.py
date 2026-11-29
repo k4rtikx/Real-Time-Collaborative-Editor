@@ -78,6 +78,13 @@ _ydocs: dict[int, bytes] = {}
 _flush_tasks: dict[int, asyncio.Task] = {}
 
 
+class _NoopRateLimiter:
+    """Drop-in rate-limiter replacement that always permits (used when RATE_LIMIT_ENABLED=False)."""
+
+    def is_allowed(self, key: str):  # noqa: ARG002
+        return True, 0.0
+
+
 def _get_redis():
     """Return an async Redis client (lazy, so settings load first)."""
     import redis.asyncio as aioredis
@@ -140,6 +147,7 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         user = self.scope.get("user")
         if not user or not user.is_authenticated:
             logger.warning("WS connect rejected: unauthenticated")
+            await self.accept()
             await self.close(code=4001)
             return
 
@@ -153,6 +161,7 @@ class DocumentConsumer(AsyncWebsocketConsumer):
                 "WS connect rejected: document not found",
                 extra={"doc_uuid": self.doc_uuid},
             )
+            await self.accept()
             await self.close(code=4004)
             return
 
@@ -163,6 +172,7 @@ class DocumentConsumer(AsyncWebsocketConsumer):
                 "WS connect rejected: no permission",
                 extra={"doc_uuid": self.doc_uuid, "user_id": user.id},
             )
+            await self.accept()
             await self.close(code=4003)
             return
 
@@ -197,22 +207,30 @@ class DocumentConsumer(AsyncWebsocketConsumer):
             encoded_state = _ydocs[self.doc_id]
 
         # 9. Send the full current state to the new client so it can catch up.
+        # Always send MSG_SYNC_STEP2 on connect so the client knows the server
+        # is ready; the client guards against zero-length data before applying.
         # The client will ALSO send MSG_SYNC1 (its state vector) in onopen and
         # we respond with the incremental diff — sending the full state here is
         # a belt-and-braces initial sync for clients that join late.
-        if encoded_state:
-            sync_msg = bytes([MSG_SYNC_STEP2]) + encoded_state
-            await self.send(bytes_data=sync_msg)
+        sync_msg = bytes([MSG_SYNC_STEP2]) + (encoded_state or b"")
+        await self.send(bytes_data=sync_msg)
 
         # 10. Rate limiter (per-user key, not per-connection, to prevent bypass)
-        from core.rate_limiting import TokenBucket, get_redis_client
+        # Respects RATE_LIMIT_ENABLED so tests that set it False skip Redis calls.
+        from django.conf import settings
 
-        self._ws_limiter = TokenBucket(
-            get_redis_client(),
-            capacity=WS_RATE_CAPACITY,
-            refill_rate=WS_RATE_REFILL,
-            key_prefix="ws_user",
-        )
+        if getattr(settings, "RATE_LIMIT_ENABLED", True):
+            from core.rate_limiting import TokenBucket, get_redis_client
+
+            self._ws_limiter = TokenBucket(
+                get_redis_client(),
+                capacity=WS_RATE_CAPACITY,
+                refill_rate=WS_RATE_REFILL,
+                key_prefix="ws_user",
+            )
+        else:
+            # No-op limiter: always permit, no Redis connection needed
+            self._ws_limiter = _NoopRateLimiter()
         self._rate_key = f"uid:{user.id}:doc:{self.doc_id}"
 
         # 11. Start heartbeat task
