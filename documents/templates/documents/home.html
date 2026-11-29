@@ -1,402 +1,599 @@
 <!DOCTYPE html>
 <html lang="en">
-
 <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Write together — Live Document Workspace</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CollabEdit — Write together in real time</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link
-        href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300;0,9..144,500;0,9..144,600;1,9..144,500&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap"
-        rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
     <style>
         :root {
-            --paper: #F6F3EC;
-            --paper-line: #E4DECD;
-            --ink: #1C1F22;
-            --ink-soft: #5B6066;
-            --ink-faint: #9A968A;
-            --coral: #E2543D;
-            --teal: #2C8C82;
-            --card-bg: #FFFEFB;
-            --line: #DCD5C4;
+            --bg:    #0a0a0a;
+            --surf:  #141414;
+            --surf2: #1c1c1c;
+            --surf3: #242424;
+            --brd:   rgba(255,255,255,.07);
+            --brd2:  rgba(255,255,255,.14);
+            --ink:   #f2f2f2;
+            --muted: #777;
+            --dim:   #444;
+            --acc:   #e8b84b;
+            --acc2:  #3ecf8e;
+            --acc3:  #e05c5c;
+            --acc4:  #5b9cf6;
+            --glow:  rgba(232,184,75,.18);
         }
 
-        * {
-            box-sizing: border-box;
+        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0 }
+        html, body { height: 100%; background: var(--bg); color: var(--ink); font-family: 'Inter', system-ui, sans-serif; -webkit-font-smoothing: antialiased; overflow-x: hidden }
+        a { color: inherit; text-decoration: none }
+
+        /* ── AMBIENT BACKGROUND ── */
+        .bg-glow {
+            position: fixed; inset: 0; z-index: 0; pointer-events: none;
+        }
+        .bg-glow::before {
+            content: "";
+            position: absolute;
+            width: 700px; height: 700px;
+            border-radius: 50%;
+            background: radial-gradient(circle, rgba(232,184,75,.09) 0%, transparent 70%);
+            top: -200px; right: -100px;
+            animation: driftA 18s ease-in-out infinite alternate;
+        }
+        .bg-glow::after {
+            content: "";
+            position: absolute;
+            width: 600px; height: 600px;
+            border-radius: 50%;
+            background: radial-gradient(circle, rgba(62,207,142,.07) 0%, transparent 70%);
+            bottom: -100px; left: -100px;
+            animation: driftB 22s ease-in-out infinite alternate;
+        }
+        @keyframes driftA { to { transform: translate(60px, 80px) } }
+        @keyframes driftB { to { transform: translate(80px, -60px) } }
+
+        /* grid lines overlay */
+        .bg-grid {
+            position: fixed; inset: 0; z-index: 0; pointer-events: none;
+            background-image:
+                linear-gradient(rgba(255,255,255,.025) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(255,255,255,.025) 1px, transparent 1px);
+            background-size: 48px 48px;
+            mask-image: radial-gradient(ellipse 80% 80% at 50% 50%, black 30%, transparent 100%);
         }
 
-        html,
-        body {
-            margin: 0;
-            padding: 0;
-        }
-
-        body {
-            background-color: var(--paper);
-            background-image: repeating-linear-gradient(to bottom,
-                    transparent 0px,
-                    transparent 35px,
-                    var(--paper-line) 36px);
-            color: var(--ink);
-            font-family: 'Inter', sans-serif;
-            min-height: 100vh;
-            -webkit-font-smoothing: antialiased;
-        }
-
+        /* ── PAGE ── */
         .page {
-            max-width: 980px;
-            margin: 0 auto;
-            padding: 64px 24px 40px;
+            position: relative; z-index: 1;
+            max-width: 1180px; margin: 0 auto;
+            padding: 28px 36px 60px;
             min-height: 100vh;
-            display: flex;
-            flex-direction: column;
+            display: flex; flex-direction: column;
         }
 
+        /* ── NAV ── */
+        .nb {
+            display: flex; align-items: center; justify-content: space-between;
+            margin-bottom: 72px;
+        }
+        .brand {
+            display: flex; align-items: center; gap: 11px;
+            font-weight: 800; font-size: 20px; letter-spacing: -.03em;
+        }
+        .brand-icon {
+            width: 38px; height: 38px; background: var(--acc);
+            border-radius: 10px; display: grid; place-items: center;
+            box-shadow: 0 0 24px rgba(232,184,75,.4), 0 4px 12px rgba(0,0,0,.5);
+        }
+        .brand-icon svg { width: 20px; height: 20px }
+        .nav-actions { display: flex; gap: 10px; align-items: center }
+
+        /* ── BUTTONS ── */
+        .btn {
+            display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+            font-family: inherit; font-weight: 600; font-size: 14px;
+            padding: 10px 20px; border-radius: 10px; border: none;
+            cursor: pointer; text-decoration: none;
+            transition: opacity .15s, transform .12s, box-shadow .15s;
+        }
+        .btn:hover  { opacity: .88; transform: translateY(-1px) }
+        .btn:active { transform: translateY(0); opacity: 1 }
+        .btn-primary { background: var(--ink); color: #111; box-shadow: 0 4px 16px rgba(255,255,255,.1) }
+        .btn-ghost   { background: var(--surf2); color: var(--ink); border: 1px solid var(--brd2) }
+        .btn-outline { background: transparent; color: var(--muted); border: 1px solid var(--brd) }
+        .btn-outline:hover { color: var(--ink); border-color: var(--brd2) }
+        .btn-acc {
+            background: linear-gradient(135deg, #f0c35a, #e8a832);
+            color: #111; font-weight: 700;
+            box-shadow: 0 6px 24px rgba(232,184,75,.4), inset 0 1px 0 rgba(255,255,255,.3);
+        }
+        .btn-acc:hover { opacity: 1; box-shadow: 0 10px 32px rgba(232,184,75,.55) }
+
+        /* ── HERO ── */
         .hero {
             flex: 1;
-            padding-top: 6vh;
-        }
-
-        .eyebrow {
-            font-family: 'IBM Plex Mono', monospace;
-            font-size: 12px;
-            letter-spacing: 0.14em;
-            text-transform: uppercase;
-            color: var(--ink-soft);
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            margin: 0 0 28px;
-        }
-
-        .eyebrow .dot {
-            width: 7px;
-            height: 7px;
-            border-radius: 50%;
-            background: var(--coral);
-            box-shadow: 0 0 0 0 rgba(226, 84, 61, 0.5);
-            animation: pulse 2.2s infinite;
-        }
-
-        @keyframes pulse {
-            0% {
-                box-shadow: 0 0 0 0 rgba(226, 84, 61, 0.45);
-            }
-
-            70% {
-                box-shadow: 0 0 0 6px rgba(226, 84, 61, 0);
-            }
-
-            100% {
-                box-shadow: 0 0 0 0 rgba(226, 84, 61, 0);
-            }
-        }
-
-        h1.headline {
-            font-family: 'Fraunces', serif;
-            font-weight: 500;
-            font-size: clamp(38px, 6vw, 66px);
-            line-height: 1.08;
-            letter-spacing: -0.01em;
-            margin: 0 0 22px;
-            min-height: 1.3em;
-        }
-
-        .seg-a {
-            color: var(--coral);
-        }
-
-        .seg-b {
-            color: var(--teal);
-        }
-
-        .caret {
-            display: inline-block;
-            width: 2px;
-            height: 0.9em;
-            background: var(--teal);
-            margin-left: 2px;
-            vertical-align: -0.05em;
-            animation: blink 1s steps(1) infinite;
-        }
-
-        @keyframes blink {
-            50% {
-                opacity: 0;
-            }
-        }
-
-        .subcopy {
-            font-size: 17px;
-            line-height: 1.6;
-            color: var(--ink-soft);
-            max-width: 520px;
-            margin: 0 0 44px;
-        }
-
-        .actions {
             display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 18px;
-            margin-bottom: 36px;
+            grid-template-columns: minmax(0,1fr) minmax(0,480px);
+            gap: 64px; align-items: center;
         }
 
+        /* badge */
+        .badge {
+            display: inline-flex; align-items: center; gap: 8px;
+            background: var(--surf2); border: 1px solid var(--brd2);
+            border-radius: 99px; padding: 5px 14px 5px 8px;
+            font-size: 12px; font-weight: 600; color: var(--muted);
+            margin-bottom: 28px;
+        }
+        .badge-dot {
+            width: 8px; height: 8px; border-radius: 50%;
+            background: var(--acc2); box-shadow: 0 0 10px var(--acc2);
+            animation: pulse 2.5s ease-in-out infinite;
+        }
+        @keyframes pulse { 50% { opacity: .35 } }
+
+        /* headline */
+        h1 {
+            font-size: clamp(40px, 5.2vw, 70px);
+            line-height: 1.04; letter-spacing: -.045em;
+            font-weight: 900; margin-bottom: 24px;
+        }
+        .h1-line2 {
+            display: block;
+            /* 3-D text effect */
+            color: var(--acc);
+            text-shadow:
+                0 1px 0  #c8961e,
+                0 2px 0  #b8860e,
+                0 3px 0  #a07600,
+                0 4px 0  #8a6500,
+                0 6px 12px rgba(0,0,0,.7),
+                0 8px 20px rgba(232,184,75,.3);
+        }
+
+        .sub {
+            font-size: 17px; line-height: 1.72;
+            color: var(--muted); max-width: 460px; margin-bottom: 38px;
+        }
+
+        /* cards */
+        .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 30px }
         .card {
-            background: var(--card-bg);
-            border: 1px solid var(--line);
-            border-radius: 10px;
-            padding: 26px 26px 24px;
-            display: flex;
-            flex-direction: column;
+            background: var(--surf);
+            border: 1px solid var(--brd);
+            border-radius: 18px; padding: 22px;
+            display: flex; flex-direction: column; gap: 12px;
+            transition: border-color .2s, box-shadow .2s, transform .2s;
+            position: relative; overflow: hidden;
+        }
+        .card::before {
+            content: ""; position: absolute; inset: 0;
+            background: linear-gradient(135deg, rgba(255,255,255,.03) 0%, transparent 60%);
+            pointer-events: none;
+        }
+        .card:hover {
+            border-color: var(--brd2);
+            box-shadow: 0 20px 50px -16px rgba(0,0,0,.8), 0 0 0 1px rgba(255,255,255,.06);
+            transform: translateY(-3px);
+        }
+        .card-icon { font-size: 22px; margin-bottom: 2px }
+        .card h2 { font-size: 15px; font-weight: 700 }
+        .card p  { font-size: 13px; line-height: 1.6; color: var(--muted); flex: 1 }
+        .card .btn { align-self: flex-start; font-size: 13px; padding: 8px 16px }
+
+        .jr { display: flex; gap: 8px }
+        .jr input {
+            flex: 1; min-width: 0;
+            font: 500 13px 'Inter', sans-serif;
+            padding: 10px 13px; border-radius: 10px;
+            border: 1px solid var(--brd); background: var(--surf2); color: var(--ink);
+            transition: border-color .15s;
+        }
+        .jr input::placeholder { color: var(--dim) }
+        .jr input:focus { outline: none; border-color: var(--acc) }
+        .jr .btn { padding: 10px 14px; font-size: 13px }
+        .err { font-size: 12px; color: var(--acc3); min-height: 1em }
+
+        .chips { display: flex; flex-wrap: wrap; gap: 8px; list-style: none }
+        .chips li {
+            display: flex; align-items: center; gap: 7px;
+            padding: 6px 14px; border-radius: 99px;
+            font-size: 13px; font-weight: 500; color: var(--muted);
+            background: var(--surf); border: 1px solid var(--brd);
+        }
+        .chip-dot { width: 7px; height: 7px; border-radius: 50%; flex: none }
+
+        /* ── 3-D SCENE ── */
+        .scene-wrap {
+            perspective: 1200px;
+            display: flex; align-items: center; justify-content: center;
+            position: relative;
         }
 
-        .card h2 {
-            font-family: 'Fraunces', serif;
-            font-weight: 600;
-            font-size: 21px;
-            margin: 0 0 8px;
+        .scene-3d {
+            position: relative;
+            transform-style: preserve-3d;
+            transform: rotateX(14deg) rotateY(-22deg);
+            transition: transform .4s cubic-bezier(.25,.8,.25,1);
+            cursor: grab;
+        }
+        .scene-3d:active { cursor: grabbing }
+
+        /* main card */
+        .mock-window {
+            width: 380px;
+            background: var(--surf);
+            border: 1px solid var(--brd2);
+            border-radius: 20px;
+            overflow: hidden;
+            box-shadow:
+                0 60px 100px -24px rgba(0,0,0,.85),
+                0 20px 40px -12px rgba(0,0,0,.6),
+                0 0 0 1px rgba(255,255,255,.06),
+                /* fake 3-D bottom/right edge */
+                6px 8px 0 rgba(255,255,255,.025),
+                12px 16px 0 rgba(255,255,255,.01);
+            transform: translateZ(0px);
         }
 
-        .card p {
-            font-size: 14px;
-            color: var(--ink-soft);
-            line-height: 1.5;
-            margin: 0 0 18px;
-            flex-grow: 1;
+        /* title bar */
+        .win-bar {
+            display: flex; align-items: center; gap: 10px;
+            padding: 13px 18px;
+            border-bottom: 1px solid var(--brd);
+            background: var(--surf2);
+        }
+        .win-dots { display: flex; gap: 6px }
+        .win-dots span { width: 11px; height: 11px; border-radius: 50% }
+        .wd-r { background: #e05c5c; box-shadow: 0 0 6px rgba(224,92,92,.5) }
+        .wd-y { background: var(--acc);  box-shadow: 0 0 6px rgba(232,184,75,.5) }
+        .wd-g { background: var(--acc2); box-shadow: 0 0 6px rgba(62,207,142,.5) }
+        .win-title { flex: 1; text-align: center; font-size: 12px; font-weight: 600; color: var(--muted) }
+        .win-avatars { display: flex; align-items: center }
+        .win-avatars .av { margin-left: -9px }
+
+        /* avatar initials */
+        .av {
+            --s: 28px;
+            width: var(--s); height: var(--s);
+            border-radius: 50%; border: 2px solid var(--bg);
+            display: grid; place-items: center;
+            font-size: calc(var(--s) * .38); font-weight: 800; color: #fff;
+            flex: none; user-select: none;
+            box-shadow: 0 4px 12px -4px rgba(0,0,0,.6);
         }
 
-        button {
-            font-family: 'Inter', sans-serif;
-            font-weight: 600;
-            font-size: 14px;
-            border: none;
-            border-radius: 7px;
-            padding: 12px 18px;
-            cursor: pointer;
-            transition: transform 0.12s ease, opacity 0.12s ease;
+        /* editor body */
+        .win-body { padding: 22px 24px 24px }
+        .doc-title {
+            font-size: 16px; font-weight: 800; letter-spacing: -.03em;
+            margin-bottom: 16px; color: var(--ink);
+        }
+        .doc-line {
+            height: 10px; border-radius: 6px; background: var(--surf2);
+            margin-bottom: 10px;
         }
 
-        button:hover {
-            opacity: 0.92;
+        /* cursor flags */
+        .cursor-wrap { position: relative; height: 0; }
+        .cursor { position: absolute; display: flex; flex-direction: column; align-items: flex-start; }
+        .cursor-flag { font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 4px 4px 4px 0; color: #111; white-space: nowrap }
+        .cursor-line { width: 2px; height: 16px; border-radius: 1px }
+
+        /* typing row */
+        .typing-row {
+            display: flex; align-items: center; gap: 10px;
+            margin-top: 18px; padding-top: 14px;
+            border-top: 1px solid var(--brd);
+        }
+        .typing-av { --s: 24px !important }
+        .typing-bubble {
+            background: var(--surf2); border: 1px solid var(--brd);
+            border-radius: 8px; padding: 7px 12px;
+            font-size: 11px; color: var(--muted);
+            display: flex; align-items: center; gap: 7px;
+        }
+        .dots span {
+            display: inline-block; width: 4px; height: 4px; border-radius: 50%;
+            background: var(--muted); animation: blink 1.4s ease-in-out infinite;
+        }
+        .dots span:nth-child(2) { animation-delay: .2s }
+        .dots span:nth-child(3) { animation-delay: .4s }
+        @keyframes blink { 0%,80%,100% { opacity: .2 } 40% { opacity: 1 } }
+
+        /* ── 3-D floating cards around the main card ── */
+        .float-card {
+            position: absolute;
+            background: var(--surf2);
+            border: 1px solid var(--brd2);
+            border-radius: 14px;
+            padding: 12px 16px;
+            font-size: 12px; font-weight: 600;
+            display: flex; align-items: center; gap: 9px;
+            box-shadow: 0 20px 50px -12px rgba(0,0,0,.8), 0 0 0 1px rgba(255,255,255,.05);
+            transform-style: preserve-3d;
+            pointer-events: none;
         }
 
-        button:active {
-            transform: scale(0.98);
+        /* "2 people editing" pill – floats top-right */
+        .fc-users {
+            top: -38px; right: -40px;
+            transform: translateZ(60px) rotateX(-6deg) rotateY(6deg);
+            animation: floatA 6s ease-in-out infinite;
+        }
+        .fc-users .av-row { display: flex; }
+        .fc-users .av-row .av { margin-left: -8px; --s: 24px }
+        .fc-users .av-row .av:first-child { margin-left: 0 }
+
+        /* "Saved" pill – floats bottom-left */
+        .fc-saved {
+            bottom: -34px; left: -44px;
+            transform: translateZ(50px) rotateX(5deg) rotateY(-8deg);
+            animation: floatB 7s ease-in-out infinite;
+            color: var(--acc2);
+        }
+        .fc-saved-icon { font-size: 16px }
+
+        /* "Live" pill – floats mid-right */
+        .fc-live {
+            top: 50%; right: -60px;
+            transform: translateY(-50%) translateZ(70px) rotateY(8deg);
+            animation: floatC 5s ease-in-out infinite;
+            flex-direction: column; gap: 4px; align-items: flex-start;
+        }
+        .fc-live-dot {
+            width: 8px; height: 8px; border-radius: 50%;
+            background: var(--acc3); box-shadow: 0 0 10px var(--acc3);
+            animation: pulse 1.5s ease-in-out infinite;
         }
 
-        button:focus-visible {
-            outline: 2px solid var(--ink);
-            outline-offset: 2px;
+        @keyframes floatA { 0%,100% { translate: 0 0 } 50% { translate: 0 -10px } }
+        @keyframes floatB { 0%,100% { translate: 0 0 } 50% { translate: 0  10px } }
+        @keyframes floatC { 0%,100% { translate: 0 0 } 50% { translate: 6px -6px } }
+
+        /* ── RESPONSIVE ── */
+        @media (max-width: 900px) {
+            .hero { grid-template-columns: 1fr }
+            .scene-wrap { order: -1; height: 320px }
+            .scene-3d { transform: rotateX(10deg) rotateY(-10deg) scale(.82) }
+            .float-card { display: none }
         }
-
-        #createBtn {
-            background: var(--ink);
-            color: var(--paper);
-            align-self: flex-start;
-        }
-
-        .join-row {
-            display: flex;
-            gap: 8px;
-        }
-
-        .join-row input {
-            flex: 1;
-            font-family: 'Inter', sans-serif;
-            font-size: 14px;
-            padding: 11px 12px;
-            border: 1px solid var(--line);
-            border-radius: 7px;
-            background: #FBFAF6;
-            color: var(--ink);
-        }
-
-        .join-row input::placeholder {
-            color: var(--ink-faint);
-        }
-
-        .join-row input:focus {
-            outline: none;
-            border-color: var(--teal);
-        }
-
-        #joinBtn {
-            background: transparent;
-            color: var(--teal);
-            border: 1px solid var(--teal);
-        }
-
-        #joinBtn:hover {
-            background: rgba(44, 140, 130, 0.08);
-            opacity: 1;
-        }
-
-        .error {
-            font-size: 12.5px;
-            color: var(--coral);
-            margin: 8px 0 0;
-            min-height: 1em;
-        }
-
-        .features {
-            display: flex;
-            gap: 22px;
-            list-style: none;
-            padding: 0;
-            margin: 0 0 8px;
-            font-family: 'IBM Plex Mono', monospace;
-            font-size: 12px;
-            color: var(--ink-soft);
-        }
-
-        .features li {
-            display: flex;
-            align-items: center;
-            gap: 6px;
-        }
-
-        .features li::before {
-            content: '';
-            width: 5px;
-            height: 5px;
-            border-radius: 50%;
-            background: var(--ink-faint);
-            display: inline-block;
-        }
-
-        footer {
-            border-top: 1px solid var(--line);
-            padding-top: 18px;
-            margin-top: 24px;
-            text-align: center;
-        }
-
-        footer p {
-            font-family: 'IBM Plex Mono', monospace;
-            font-size: 11.5px;
-            letter-spacing: 0.04em;
-            color: var(--ink-faint);
-            margin: 0;
-        }
-
-        @media (max-width:640px) {
-            .actions {
-                grid-template-columns: 1fr;
-            }
-
-            .features {
-                flex-wrap: wrap;
-                row-gap: 8px;
-            }
-
-            .page {
-                padding-top: 40px;
-            }
+        @media (max-width: 540px) {
+            .cards { grid-template-columns: 1fr }
+            .page { padding: 20px 18px 40px }
+            .nb { margin-bottom: 40px }
+            h1 { font-size: 36px }
         }
     </style>
 </head>
 
 <body>
-    <div class="page">
-        <main class="hero">
-            <p class="eyebrow"><span class="dot"></span>Live document workspace</p>
-            <h1 class="headline"><span id="typed"></span><span class="caret" id="caret"></span></h1>
-            <p class="subcopy">No sign-in. No setup. Start a document or join one already in progress — every change is
-                shared the moment you make it.</p>
+<div class="bg-glow"></div>
+<div class="bg-grid"></div>
 
-            <div class="actions">
+<div class="page">
+
+    <!-- NAV -->
+    <nav class="nb">
+        <a class="brand" href="/">
+            <div class="brand-icon">
+                <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <path d="M4 5h12M4 9h8M4 13h10" stroke="#111" stroke-width="2.2" stroke-linecap="round"/>
+                </svg>
+            </div>
+            CollabEdit
+        </a>
+        <div class="nav-actions">
+            <a class="btn btn-outline" href="/accounts/login/">Sign in</a>
+            <a class="btn btn-primary" href="/accounts/register/">Get started →</a>
+        </div>
+    </nav>
+
+    <!-- HERO -->
+    <main class="hero">
+
+        <!-- LEFT -->
+        <div class="hero-left">
+            <div class="badge">
+                <span class="badge-dot"></span>
+                Live collaboration · No sign-up required to join
+            </div>
+
+            <h1>
+                Write together,
+                <span class="h1-line2">in real time.</span>
+            </h1>
+
+            <p class="sub">
+                Start a document, share the link, and edit together — instantly.
+                Every keystroke syncs the moment you type it, powered by conflict-free CRDT.
+            </p>
+
+            <div class="cards">
                 <div class="card">
+                    <div class="card-icon">✏️</div>
                     <h2>Start fresh</h2>
-                    <p>Spin up a new document with its own private link. Share it with anyone you want to write with.
-                    </p>
-                    <button id="createBtn">Create new document →</button>
+                    <p>Create a new document and get a shareable link instantly.</p>
+                    <button class="btn btn-acc" id="createBtn">New document</button>
                 </div>
                 <div class="card">
-                    <h2>Join a document</h2>
-                    <p>Paste a link or room code to jump straight into an existing session.</p>
-                    <div class="join-row">
-                        <input id="joinInput" type="text" placeholder="Paste document link or code" />
-                        <button id="joinBtn">Join</button>
+                    <div class="card-icon">🔗</div>
+                    <h2>Join a session</h2>
+                    <p>Paste a link or room code to hop into an existing doc.</p>
+                    <div class="jr">
+                        <input id="joinInput" type="text" placeholder="Paste link or code" aria-label="Document link or code">
+                        <button class="btn btn-ghost" id="joinBtn">Join</button>
                     </div>
-                    <p class="error" id="joinError"></p>
+                    <p class="err" id="joinError" role="alert"></p>
                 </div>
             </div>
 
-            <ul class="features">
-                <li>Real-time sync</li>
-                <li>Auto-saved</li>
-                <li>Share by link</li>
+            <ul class="chips">
+                <li><span class="chip-dot" style="background:var(--acc2)"></span>Real-time sync</li>
+                <li><span class="chip-dot" style="background:var(--acc)"></span>Auto-saved</li>
+                <li><span class="chip-dot" style="background:var(--acc4)"></span>Share by link</li>
+                <li><span class="chip-dot" style="background:var(--acc3)"></span>Conflict-free CRDT</li>
             </ul>
-        </main>
+        </div>
 
-        <footer>
-            <p>Django · Channels · Redis · WebSockets · PostgreSQL</p>
-        </footer>
-    </div>
+        <!-- RIGHT — 3-D mock editor -->
+        <div class="hero-right">
+            <div class="scene-wrap">
+                <div class="scene-3d" id="scene3d">
 
-    <script>
-        // --- Typing animation: two collaborators finishing one sentence ---
-        const segments = [
-            { text: "Write together,", cls: "seg-a" },
-            { text: " in real time.", cls: "seg-b" }
-        ];
-        const typedEl = document.getElementById('typed');
-        const caret = document.getElementById('caret');
+                    <!-- floating pill: users -->
+                    <div class="float-card fc-users">
+                        <div class="av-row" id="fcUsers"></div>
+                        <span style="color:var(--muted); font-weight:500">2 editing now</span>
+                    </div>
 
-        function typeSegments(segs, i = 0, j = 0) {
-            if (i >= segs.length) return; // done — caret keeps blinking in last color
-            const seg = segs[i];
-            caret.style.background = seg.cls === 'seg-a' ? 'var(--coral)' : 'var(--teal)';
+                    <!-- floating pill: live -->
+                    <div class="float-card fc-live">
+                        <div style="display:flex;align-items:center;gap:7px">
+                            <span class="fc-live-dot"></span>
+                            <span style="color:var(--acc3)">LIVE</span>
+                        </div>
+                        <span style="color:var(--muted);font-weight:500;font-size:11px">WebSocket active</span>
+                    </div>
 
-            if (j === 0) {
-                const span = document.createElement('span');
-                span.className = seg.cls;
-                span.id = 'live-seg-' + i;
-                typedEl.appendChild(span);
-            }
-            const span = document.getElementById('live-seg-' + i);
+                    <!-- main card -->
+                    <div class="mock-window">
+                        <div class="win-bar">
+                            <div class="win-dots">
+                                <span class="wd-r"></span>
+                                <span class="wd-y"></span>
+                                <span class="wd-g"></span>
+                            </div>
+                            <span class="win-title">Q3 Strategy.doc</span>
+                            <div class="win-avatars" id="winAvatars"></div>
+                        </div>
 
-            if (j < seg.text.length) {
-                span.textContent += seg.text[j];
-                setTimeout(() => typeSegments(segs, i, j + 1), 38 + Math.random() * 35);
-            } else {
-                setTimeout(() => typeSegments(segs, i + 1, 0), 260);
-            }
-        }
-        typeSegments(segments);
+                        <div class="win-body">
+                            <div class="doc-title">Q3 Product Strategy</div>
 
-        // --- Create new document: generate a UUID room and redirect ---
-        document.getElementById('createBtn').addEventListener('click', () => {
-            window.location.href = "/home";
-        });
+                            <div class="cursor-wrap">
+                                <div class="cursor" style="left:36%">
+                                    <span class="cursor-flag" style="background:var(--acc)">Aditi</span>
+                                    <span class="cursor-line" style="background:var(--acc)"></span>
+                                </div>
+                            </div>
+                            <div class="doc-line" style="width:94%"></div>
+                            <div class="doc-line" style="width:88%"></div>
+                            <div class="doc-line" style="width:76%; background:rgba(232,184,75,.2)"></div>
 
-        // --- Join existing document: extract UUID from pasted link or code ---
-        const joinInput = document.getElementById('joinInput');
-        const joinError = document.getElementById('joinError');
-        const uuidPattern = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+                            <div class="cursor-wrap" style="margin-top:2px">
+                                <div class="cursor" style="left:60%">
+                                    <span class="cursor-flag" style="background:var(--acc4)">Rohit</span>
+                                    <span class="cursor-line" style="background:var(--acc4)"></span>
+                                </div>
+                            </div>
+                            <div class="doc-line" style="width:91%"></div>
+                            <div class="doc-line" style="width:63%"></div>
 
-        function attemptJoin() {
-            const value = joinInput.value.trim();
-            joinError.textContent = '';
-            if (!value) {
-                joinError.textContent = 'Paste a document link or code first.';
-                return;
-            }
-            const match = value.match(uuidPattern);
-            if (match) {
-                window.location.href = '/' + match[0] + '/';
-            } else {
-                joinError.textContent = "That doesn't look like a valid document link or code.";
-            }
-        }
+                            <div class="typing-row">
+                                <span class="av typing-av" id="typingAv"></span>
+                                <div class="typing-bubble">
+                                    Priya is typing
+                                    <span class="dots"><span></span><span></span><span></span></span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
 
-        document.getElementById('joinBtn').addEventListener('click', attemptJoin);
-        joinInput.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') attemptJoin();
-        });
-    </script>
+                    <!-- floating pill: saved -->
+                    <div class="float-card fc-saved">
+                        <span class="fc-saved-icon">✓</span>
+                        <div>
+                            <div style="font-size:11px;font-weight:700;color:var(--acc2)">All changes saved</div>
+                            <div style="font-size:10px;font-weight:500;color:var(--muted)">Just now</div>
+                        </div>
+                    </div>
+
+                </div>
+            </div>
+        </div>
+
+    </main>
+</div>
+
+<script>
+    const PEOPLE = [
+        { name: 'Aditi', bg: '#92400e', fg: '#fef3c7' },
+        { name: 'Rohit', bg: '#1e40af', fg: '#dbeafe' },
+        { name: 'Priya', bg: '#065f46', fg: '#d1fae5' },
+        { name: 'Karan', bg: '#6d28d9', fg: '#ede9fe' },
+    ];
+
+    function makeAv(person, size) {
+        const el = document.createElement('span');
+        el.className = 'av';
+        el.textContent = person.name[0].toUpperCase();
+        el.style.background = person.bg;
+        el.style.color = person.fg;
+        if (size) el.style.setProperty('--s', size + 'px');
+        el.title = person.name;
+        return el;
+    }
+
+    // win-bar avatars
+    [PEOPLE[0], PEOPLE[1], PEOPLE[2]].forEach(p => {
+        document.getElementById('winAvatars').appendChild(makeAv(p, 26));
+    });
+
+    // floating pill avatars
+    [PEOPLE[0], PEOPLE[1]].forEach(p => {
+        document.getElementById('fcUsers').appendChild(makeAv(p, 24));
+    });
+
+    // typing avatar
+    const ta = document.getElementById('typingAv');
+    ta.textContent = 'P';
+    ta.style.background = PEOPLE[2].bg;
+    ta.style.color = PEOPLE[2].fg;
+    ta.style.setProperty('--s', '24px');
+
+    // ── 3-D mouse-tilt on the scene
+    const scene = document.getElementById('scene3d');
+    const wrap  = scene.closest('.scene-wrap');
+    let raf = null;
+    let currentRx = 14, currentRy = -22;
+    let targetRx  = 14, targetRy  = -22;
+
+    wrap.addEventListener('pointermove', e => {
+        const r = wrap.getBoundingClientRect();
+        const nx = (e.clientX - r.left) / r.width  - .5;   // -0.5 to 0.5
+        const ny = (e.clientY - r.top)  / r.height - .5;
+        targetRy = -22 + nx * 36;
+        targetRx =  14 - ny * 28;
+    });
+    wrap.addEventListener('pointerleave', () => {
+        targetRx = 14; targetRy = -22;
+    });
+
+    (function animate() {
+        currentRx += (targetRx - currentRx) * .08;
+        currentRy += (targetRy - currentRy) * .08;
+        scene.style.transform = `rotateX(${currentRx}deg) rotateY(${currentRy}deg)`;
+        requestAnimationFrame(animate);
+    })();
+
+    // ── buttons
+    document.getElementById('createBtn').onclick = () => { location.href = '/home' };
+
+    const ji = document.getElementById('joinInput');
+    const je = document.getElementById('joinError');
+    const re = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+    function join() {
+        const v = ji.value.trim(); je.textContent = '';
+        if (!v) { je.textContent = 'Paste a document link or code first.'; return }
+        const m = v.match(re);
+        m ? location.href = '/' + m[0] + '/' : je.textContent = "That doesn't look like a valid link or code.";
+    }
+    document.getElementById('joinBtn').onclick = join;
+    ji.addEventListener('keydown', e => { if (e.key === 'Enter') join() });
+</script>
 </body>
-
 </html>

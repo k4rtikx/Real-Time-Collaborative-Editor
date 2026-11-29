@@ -1,10 +1,10 @@
 import os
-from dotenv import load_dotenv
+from pathlib import Path
+
 import dj_database_url
+from dotenv import load_dotenv
 
 load_dotenv()
-
-from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -42,7 +42,11 @@ CHANNEL_LAYERS = {
     "default": {
         "BACKEND": "channels_redis.core.RedisChannelLayer",
         "CONFIG": {
-            "hosts": [os.getenv("REDIS_URL", f"redis://{os.getenv('REDIS_HOST', '127.0.0.1')}:6379")]
+            "hosts": [
+                os.getenv(
+                    "REDIS_URL", f"redis://{os.getenv('REDIS_HOST', '127.0.0.1')}:6379"
+                )
+            ]
         },
     },
 }
@@ -67,15 +71,13 @@ TEMPLATES = [
 WSGI_APPLICATION = "doc_editor.wsgi.application"
 
 
-
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 if DATABASE_URL:
     DATABASES = {
         "default": dj_database_url.parse(DATABASE_URL)
-    }#Django was connecting to Neon because DATABASE_URL existed
+    }  # Django was connecting to Neon because DATABASE_URL existed
     print("DATABASE_URL =", DATABASE_URL)
-
 
 
 AUTH_PASSWORD_VALIDATORS = [
