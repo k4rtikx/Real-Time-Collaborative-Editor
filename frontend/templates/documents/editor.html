@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}{{ document.title }} — CollabEdit{% endblock %}
+{% block title %}{{ document.title }} â€” CollabEdit{% endblock %}
 
 {% block extra_head %}
 <!-- Quill 1.3.7 (required for y-quill compatibility) -->
@@ -10,12 +10,10 @@
 <script src="https://cdn.jsdelivr.net/npm/yjs@13.6.18/dist/yjs.min.js"></script>
 <!-- y-quill binding -->
 <script src="https://cdn.jsdelivr.net/npm/y-quill@0.1.6/dist/y-quill.min.js"></script>
-<!-- y-websocket provider for syncing over our custom WebSocket -->
-<script src="https://cdn.jsdelivr.net/npm/y-websocket@1.5.3/dist/y-websocket.cjs.js"></script>
 
 <style>
   /* ------------------------------------------------------------------ */
-  /* Layout — full-height split: toolbar + editor + sidebar              */
+  /* Layout â€” full-height split: toolbar + editor + sidebar              */
   /* ------------------------------------------------------------------ */
   body { overflow: hidden; }
 
@@ -101,7 +99,7 @@
   .ql-toolbar button:hover .ql-fill,
   .ql-toolbar button.ql-active .ql-fill   { fill:   var(--accent-hover); }
 
-  /* Sidebar — presence panel */
+  /* Sidebar â€” presence panel */
   .sidebar {
     width: 220px;
     flex-shrink: 0;
@@ -139,7 +137,7 @@
   .user-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .user-me { color: var(--accent-hover); }
 
-  /* Sidebar — share panel */
+  /* Sidebar â€” share panel */
   .share-pane { padding: .75rem 1rem; overflow-y: auto; flex: 1; }
   .share-pane h3 {
     font-size: .72rem;
@@ -165,7 +163,7 @@
 
   <!-- Top bar -->
   <div class="editor-topbar">
-    <a href="{% url 'documents:list' %}" class="btn btn-secondary btn-sm">← Back</a>
+    <a href="{% url 'documents:list' %}" class="btn btn-secondary btn-sm">â† Back</a>
     <input
       id="doc-title"
       class="doc-title-input"
@@ -174,7 +172,7 @@
       maxlength="255"
       aria-label="Document title"
     />
-    <span id="save-status" class="save-status">—</span>
+    <span id="save-status" class="save-status">â€”</span>
 
     {% if role != "viewer" %}
     <a href="{% url 'documents:revisions' document.uuid %}" class="btn btn-secondary btn-sm">Revisions</a>
@@ -224,7 +222,7 @@
             <span class="user-name">{{ perm.user.username }} ({{ perm.role }})</span>
             <form method="post" action="{% url 'documents:revoke' document.uuid perm.user.username %}">
               {% csrf_token %}
-              <button class="btn btn-danger btn-sm" type="submit" title="Revoke">✕</button>
+              <button class="btn btn-danger btn-sm" type="submit" title="Revoke">âœ•</button>
             </form>
           </div>
           {% endfor %}
@@ -238,24 +236,33 @@
 </div><!-- /.editor-layout -->
 
 <script>
-// ------------------------------------------------------------------ //
-// Configuration injected from Django context                          //
-// ------------------------------------------------------------------ //
-const DOC_UUID   = "{{ document.uuid }}";
+// ================================================================== //
+// CollabEdit — real-time collaborative editor                        //
+// Protocol: custom binary Yjs over WebSocket                        //
+//   byte 0 = MSG_SYNC1  : state-vector exchange (both directions)   //
+//   byte 1 = MSG_SYNC2  : diff reply                                //
+//   byte 2 = MSG_UPDATE : delta from one editor -> all peers apply  //
+//   byte 3 = MSG_AWARENESS: cursor/selection metadata              //
+// ================================================================== //
+const DOC_UUID     = "{{ document.uuid }}";
 const CURRENT_USER = "{{ request.user.username|escapejs }}";
-const CAN_EDIT   = {% if role != "viewer" %}true{% else %}false{% endif %};
+const CAN_EDIT     = {% if role != "viewer" %}true{% else %}false{% endif %};
+const WS_SCHEME    = location.protocol === "https:" ? "wss" : "ws";
+const WS_URL       = `${WS_SCHEME}://${location.host}/ws/documents/${DOC_UUID}/`;
 
-// WebSocket URL: use wss:// in production, ws:// locally.
-const WS_SCHEME  = location.protocol === "https:" ? "wss" : "ws";
-const WS_URL     = `${WS_SCHEME}://${location.host}/ws/documents/${DOC_UUID}/`;
+const MSG_SYNC1     = 0;
+const MSG_SYNC2     = 1;
+const MSG_UPDATE    = 2;
+const MSG_AWARENESS = 3;
 
-// ------------------------------------------------------------------ //
-// Quill initialisation                                                //
-// ------------------------------------------------------------------ //
+// Sentinel: updates we apply from the server carry this origin so we do NOT echo them back
+const REMOTE = "remote";
+
+// ---- Quill -------------------------------------------------------- //
 const quill = new Quill("#quill-editor", {
   theme: "snow",
   readOnly: !CAN_EDIT,
-  placeholder: CAN_EDIT ? "Start writing…" : "This document is read-only.",
+  placeholder: CAN_EDIT ? "Start writing..." : "This document is read-only.",
   modules: {
     toolbar: CAN_EDIT ? [
       [{ header: [1, 2, 3, false] }],
@@ -269,142 +276,122 @@ const quill = new Quill("#quill-editor", {
   },
 });
 
-// ------------------------------------------------------------------ //
-// Yjs document + QuillBinding                                         //
-// ------------------------------------------------------------------ //
-const ydoc  = new Y.Doc();
-const ytext = ydoc.getText("quill");
+// ---- Yjs ---------------------------------------------------------- //
+const ydoc    = new Y.Doc();
+const ytext   = ydoc.getText("quill");
 const binding = new QuillBinding(ytext, quill);
 
-// ------------------------------------------------------------------ //
-// WebSocket provider (custom — speaks our binary protocol)            //
-// ------------------------------------------------------------------ //
-let ws = null;
+// ---- WebSocket ---------------------------------------------------- //
+let ws             = null;
 let reconnectTimer = null;
-let reconnectAttempt = 0;
-const MAX_RECONNECT_DELAY = 30_000;
+let reconnectDelay = 1000;
 
-const MSG_SYNC1   = 0;
-const MSG_SYNC2   = 1;
-const MSG_UPDATE  = 2;
-const MSG_AWARENESS = 3;
+// ---- Send helper -------------------------------------------------- //
+function wsSend(typeId, payload) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const out = new Uint8Array(1 + (payload ? payload.length : 0));
+  out[0] = typeId;
+  if (payload) out.set(payload, 1);
+  ws.send(out.buffer);
+}
 
+// ---- Local-change listener (registered ONCE, never duplicated) ---- //
+// origin === REMOTE -> update came from server; skip to avoid echo loop
+// origin === undefined -> local keystroke; send to server
+ydoc.on("update", (update, origin) => {
+  if (origin === REMOTE) return;
+  if (!CAN_EDIT) return;
+  wsSend(MSG_UPDATE, update);
+  setStatus("saving", "Saving...");
+  setTimeout(() => setStatus("saved", "Saved"), 600);
+});
+
+// ---- Text-frame handler (presence JSON) --------------------------- //
+function handleTextMessage(evt) {
+  try {
+    const msg = JSON.parse(evt.data);
+    if (msg.type === "presence") renderPresence(msg.users);
+  } catch (_) {}
+}
+
+// ---- connect() ---------------------------------------------------- //
 function connect() {
   ws = new WebSocket(WS_URL);
   ws.binaryType = "arraybuffer";
 
-  ws.addEventListener("open", () => {
-    reconnectAttempt = 0;
+  ws.onopen = () => {
+    reconnectDelay = 1000;
     setStatus("saved", "Connected");
-
-    // Send Sync Step 1 — our state vector
-    const sv = Y.encodeStateVector(ydoc);
-    const msg = new Uint8Array(1 + sv.length);
-    msg[0] = MSG_SYNC1;
-    msg.set(sv, 1);
-    ws.send(msg);
-  });
+    // Sync Step 1: tell server our state vector so it only sends what we are missing
+    wsSend(MSG_SYNC1, Y.encodeStateVector(ydoc));
+  };
 
   ws.addEventListener("message", (evt) => {
+    if (typeof evt.data === "string") { handleTextMessage(evt); return; }
     const data = new Uint8Array(evt.data);
     if (!data.length) return;
-    const type = data[0];
-    const payload = data.slice(1);
+    const type = data[0], payload = data.subarray(1);
 
     switch (type) {
-      case MSG_SYNC2:
-        // Server sent us missing updates — apply to our Y.Doc
-        if (payload.length > 0) {
-          Y.applyUpdate(ydoc, payload);
+      case MSG_SYNC1:
+        // Server asking: "what do I lack?" — send only what server is missing
+        if (CAN_EDIT) {
+          const diff = Y.encodeStateAsUpdate(ydoc, payload);
+          if (diff.length > 2) wsSend(MSG_SYNC2, diff);
         }
         break;
-
+      case MSG_SYNC2:
       case MSG_UPDATE:
-        // Another user's delta — apply
-        Y.applyUpdate(ydoc, payload);
-        break;
-
-      case MSG_AWARENESS:
-        // Awareness (cursors) — handled by y-websocket awareness protocol
+        if (payload.length > 0) {
+          try {
+            Y.applyUpdate(ydoc, payload, REMOTE);
+          } catch (e) {
+            console.warn("[CollabEdit] applyUpdate failed:", e);
+          }
+        }
         break;
     }
   });
 
-  // Listen for our Y.Doc local changes and send them to the server
-  ydoc.on("update", (update, origin) => {
-    if (!CAN_EDIT) return;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      const msg = new Uint8Array(1 + update.length);
-      msg[0] = MSG_UPDATE;
-      msg.set(update, 1);
-      ws.send(msg);
-      setStatus("saving", "Saving…");
+  ws.onclose = (evt) => {
+    const fatal = { 4001: "Not authenticated", 4003: "Access denied", 4004: "Document not found" };
+    if (fatal[evt.code]) { setStatus("error", fatal[evt.code]); return; }
+    setStatus("error", "Reconnecting...");
+    if (!reconnectTimer) {
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+        connect();
+      }, reconnectDelay);
     }
-  });
+  };
 
-  ws.addEventListener("close", (evt) => {
-    if (evt.code === 4001) { setStatus("error", "Not authenticated — please log in"); return; }
-    if (evt.code === 4003) { setStatus("error", "Access denied"); return; }
-    if (evt.code === 4004) { setStatus("error", "Document not found"); return; }
-    setStatus("error", "Disconnected — reconnecting…");
-    scheduleReconnect();
-  });
-
-  ws.addEventListener("error", () => {
-    setStatus("error", "Connection error");
-  });
+  ws.onerror = () => setStatus("error", "Connection error");
 }
 
-function scheduleReconnect() {
-  if (reconnectTimer) return;
-  const delay = Math.min(1000 * Math.pow(2, reconnectAttempt++), MAX_RECONNECT_DELAY);
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    connect();
-  }, delay);
-}
-
-// ------------------------------------------------------------------ //
-// Presence panel (server pushes JSON text frames)                     //
-// ------------------------------------------------------------------ //
-function updatePresencePanel(users) {
+// ---- Presence panel ---------------------------------------------- //
+function renderPresence(users) {
   const list = document.getElementById("user-list");
+  if (!list) return;
   list.innerHTML = "";
-  users.forEach(u => {
-    const item = document.createElement("div");
-    item.className = "user-item";
-    const dot = document.createElement("span");
+  (users || []).forEach(u => {
+    const row  = document.createElement("div");
+    row.className = "user-item";
+    const dot  = document.createElement("span");
     dot.className = "user-dot";
+    dot.style.background = u.color || "#6fe0a0";
     const name = document.createElement("span");
-    name.className = "user-name" + (u.username === CURRENT_USER ? " user-me" : "");
-    name.textContent = u.username + (u.username === CURRENT_USER ? " (you)" : "");
-    item.append(dot, name);
-    list.appendChild(item);
+    const isMe = u.username === CURRENT_USER;
+    name.className = "user-name" + (isMe ? " user-me" : "");
+    name.textContent = u.username + (isMe ? " (you)" : "");
+    row.append(dot, name);
+    list.appendChild(row);
   });
 }
 
-// Hook into message event for JSON (presence) frames
-function handleTextMessage(evt) {
-  try {
-    const data = JSON.parse(evt.data);
-    if (data.type === "presence") updatePresencePanel(data.users);
-  } catch (_) {}
-}
-
-// Extend connect() to also handle text messages
-const _origConnect = connect;
-connect = function() {
-  _origConnect();
-  ws.addEventListener("message", (evt) => {
-    if (typeof evt.data === "string") handleTextMessage(evt);
-  });
-};
-
-// ------------------------------------------------------------------ //
-// Document title autosave                                             //
-// ------------------------------------------------------------------ //
+// ---- Title autosave ---------------------------------------------- //
 const titleInput = document.getElementById("doc-title");
-let titleTimer = null;
+let   titleTimer = null;
 if (titleInput && !titleInput.readOnly) {
   titleInput.addEventListener("input", () => {
     clearTimeout(titleTimer);
@@ -423,29 +410,25 @@ if (titleInput && !titleInput.readOnly) {
   });
 }
 
-// ------------------------------------------------------------------ //
-// Helpers                                                             //
-// ------------------------------------------------------------------ //
+// ---- Helpers ------------------------------------------------------ //
+let statusClear = null;
 function setStatus(state, text) {
+  clearTimeout(statusClear);
   const el = document.getElementById("save-status");
+  if (!el) return;
   el.className = "save-status " + state;
   el.textContent = text;
-  if (state === "saved") setTimeout(() => { el.textContent = ""; el.className = "save-status"; }, 3000);
+  if (state === "saved") {
+    statusClear = setTimeout(() => { el.textContent = ""; el.className = "save-status"; }, 3000);
+  }
 }
 
 function getCookie(name) {
-  const v = document.cookie.match("(^|;) ?" + name + "=([^;]*)(;|$)");
-  return v ? v[2] : null;
+  const m = document.cookie.match("(^|;) ?" + name + "=([^;]*)(;|$)");
+  return m ? m[2] : null;
 }
 
-// Listen for successful saves (triggered after Y.Doc "update" fires)
-ydoc.on("update", () => {
-  setTimeout(() => setStatus("saved", "Saved"), 500);
-});
-
-// ------------------------------------------------------------------ //
-// Boot                                                                //
-// ------------------------------------------------------------------ //
+// ---- Boot --------------------------------------------------------- //
 connect();
 </script>
 {% endblock %}
