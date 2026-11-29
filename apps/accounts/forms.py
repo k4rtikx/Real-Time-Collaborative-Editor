@@ -38,9 +38,18 @@ class RegistrationForm(UserCreationForm):
         self.fields["password1"].help_text = ""
         self.fields["password2"].help_text = ""
 
+    def clean_username(self) -> str:
+        """Reject usernames that differ only in case (e.g. 'Admin' when 'admin' exists)."""
+        username = self.cleaned_data.get("username", "").strip()
+        if User.objects.filter(username__iexact=username).exists():
+            raise forms.ValidationError(
+                "A user with that username already exists."
+            )
+        return username
+
     def clean_email(self) -> str:
         email = self.cleaned_data.get("email", "").lower().strip()
-        if email and User.objects.filter(email=email).exists():
+        if email and User.objects.filter(email__iexact=email).exists():
             raise forms.ValidationError(
                 "An account with this email address already exists."
             )

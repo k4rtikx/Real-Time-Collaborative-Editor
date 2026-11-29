@@ -185,13 +185,24 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         await self._presence.add_connection(self.doc_id, self.conn_id, user)
         await self._broadcast_presence()
 
-        # 8. Load Yjs state
-        encoded_state = await self._load_ydoc_state()
-        _ydocs[self.doc_id] = encoded_state
+        # 8. Load Yjs state.
+        # IMPORTANT: Do NOT overwrite an already-populated in-memory state.
+        # If another connection on this process already has the latest merged
+        # state in _ydocs, using it is correct and avoids resetting everyone's
+        # CRDT to a stale Redis/DB snapshot taken before the last flush.
+        if self.doc_id not in _ydocs or not _ydocs[self.doc_id]:
+            encoded_state = await self._load_ydoc_state()
+            _ydocs[self.doc_id] = encoded_state
+        else:
+            encoded_state = _ydocs[self.doc_id]
 
-        # 9. Send Sync Step 1 response (full state) so the client can initialise
-        sync_msg = bytes([MSG_SYNC_STEP2]) + (encoded_state or b"")
-        await self.send(bytes_data=sync_msg)
+        # 9. Send the full current state to the new client so it can catch up.
+        # The client will ALSO send MSG_SYNC1 (its state vector) in onopen and
+        # we respond with the incremental diff — sending the full state here is
+        # a belt-and-braces initial sync for clients that join late.
+        if encoded_state:
+            sync_msg = bytes([MSG_SYNC_STEP2]) + encoded_state
+            await self.send(bytes_data=sync_msg)
 
         # 10. Rate limiter (per-user key, not per-connection, to prevent bypass)
         from core.rate_limiting import TokenBucket, get_redis_client
@@ -273,6 +284,8 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         """
         Client sent its state vector.
         Respond with only the updates the client is missing (proper diff).
+        Only send MSG_SYNC2 if the diff is non-trivial (> 2 bytes) to avoid
+        sending the client an empty/no-op update that some Yjs versions reject.
         """
         current = _ydocs.get(self.doc_id, b"")
         try:
@@ -285,8 +298,10 @@ class DocumentConsumer(AsyncWebsocketConsumer):
                 extra={"doc_id": self.doc_id, "error": str(exc)},
             )
             diff = current
-        response = bytes([MSG_SYNC_STEP2]) + diff
-        await self.send(bytes_data=response)
+        # Only send if there is meaningful content (pycrdt empty state = 2 bytes)
+        if diff and len(diff) > 2:
+            response = bytes([MSG_SYNC_STEP2]) + diff
+            await self.send(bytes_data=response)
 
     async def _handle_update(self, update: bytes):
         """
@@ -341,10 +356,12 @@ class DocumentConsumer(AsyncWebsocketConsumer):
                 extra={"doc_id": self.doc_id, "error": str(e)},
             )
 
-        # Broadcast raw update to peers (they apply it on their own Y.Doc)
+        # Broadcast raw update to peers (they apply it on their own Y.Doc).
+        # Encode bytes as a list of ints so the payload is JSON-safe regardless
+        # of which channel-layer serialiser (msgpack or JSON) is active.
         await self.channel_layer.group_send(
             self.room_name,
-            {"type": "ydoc_update", "update": update, "sender": self.conn_id},
+            {"type": "ydoc_update", "update": list(update), "sender": self.conn_id},
         )
 
         # Debounced flush
@@ -359,7 +376,11 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         """Forward awareness message (cursors/selections) to peers."""
         await self.channel_layer.group_send(
             self.room_name,
-            {"type": "awareness_update", "payload": payload, "sender": self.conn_id},
+            {
+                "type": "awareness_update",
+                "payload": list(payload),
+                "sender": self.conn_id,
+            },
         )
 
     # ------------------------------------------------------------------
@@ -369,14 +390,17 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         """Relay a Yjs update to this connection (from another peer)."""
         if event["sender"] == self.conn_id:
             return  # don't echo back to sender
-        msg = bytes([MSG_UPDATE]) + event["update"]
+        # update is stored as a list of ints (JSON-safe); convert back to bytes
+        update_bytes = bytes(event["update"])
+        msg = bytes([MSG_UPDATE]) + update_bytes
         await self.send(bytes_data=msg)
 
     async def awareness_update(self, event):
         """Relay awareness to this connection."""
         if event["sender"] == self.conn_id:
             return
-        msg = bytes([MSG_AWARENESS]) + event["payload"]
+        payload_bytes = bytes(event["payload"])
+        msg = bytes([MSG_AWARENESS]) + payload_bytes
         await self.send(bytes_data=msg)
 
     async def presence_update(self, event):
