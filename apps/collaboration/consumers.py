@@ -76,6 +76,15 @@ YDOC_TTL = 86400  # 24 hours
 # each worker's first connection so workers stay consistent via Redis.
 _ydocs: dict[int, bytes] = {}
 _flush_tasks: dict[int, asyncio.Task] = {}
+_doc_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_doc_lock(doc_id: int) -> asyncio.Lock:
+    # No await between get and set, so this is safe on one event loop.
+    lock = _doc_locks.get(doc_id)
+    if lock is None:
+        lock = _doc_locks[doc_id] = asyncio.Lock()
+    return lock
 
 
 class _NoopRateLimiter:
@@ -128,6 +137,16 @@ def _diff_state(current_state: bytes, client_sv: bytes) -> bytes:
     except Exception:
         # Unreadable state vector — send full state
         return bytes(doc.get_update())
+
+
+def _state_vector(current_state: bytes) -> bytes:
+    """Return the Yjs state vector for current_state (used for bidirectional sync)."""
+    import pycrdt
+
+    doc = pycrdt.Doc()
+    if current_state:
+        doc.apply_update(current_state)
+    return bytes(doc.get_state())
 
 
 # ---------------------------------------------------------------------------
@@ -200,10 +219,9 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         # If another connection on this process already has the latest merged
         # state in _ydocs, using it is correct and avoids resetting everyone's
         # CRDT to a stale Redis/DB snapshot taken before the last flush.
-        if self.doc_id not in _ydocs or not _ydocs[self.doc_id]:
-            encoded_state = await self._load_ydoc_state()
-            _ydocs[self.doc_id] = encoded_state
-        else:
+        async with _get_doc_lock(self.doc_id):
+            if not _ydocs.get(self.doc_id):
+                _ydocs[self.doc_id] = await self._load_ydoc_state()
             encoded_state = _ydocs[self.doc_id]
 
         # 9. Send the full current state to the new client so it can catch up.
@@ -285,6 +303,10 @@ class DocumentConsumer(AsyncWebsocketConsumer):
 
         if msg_type == MSG_SYNC_STEP1:
             await self._handle_sync_step1(payload)
+        elif msg_type == MSG_SYNC_STEP2:
+            # Client answering our SYNC1 with what we were missing.
+            if self.role != "viewer":  # viewers are read-only: ignore, don't kick
+                await self._handle_update(payload)
         elif msg_type == MSG_UPDATE:
             await self._handle_update(payload)
         elif msg_type == MSG_AWARENESS:
@@ -301,15 +323,16 @@ class DocumentConsumer(AsyncWebsocketConsumer):
     async def _handle_sync_step1(self, client_sv: bytes):
         """
         Client sent its state vector.
-        Respond with only the updates the client is missing (proper diff).
+        1. Respond with only the updates the client is missing (SYNC2 diff).
+        2. Ask the client for what the server is missing (send our SYNC1).
         Only send MSG_SYNC2 if the diff is non-trivial (> 2 bytes) to avoid
         sending the client an empty/no-op update that some Yjs versions reject.
         """
-        current = _ydocs.get(self.doc_id, b"")
+        async with _get_doc_lock(self.doc_id):
+            current = _ydocs.get(self.doc_id, b"")
+        loop = asyncio.get_running_loop()
         try:
-            diff = await asyncio.get_event_loop().run_in_executor(
-                None, _diff_state, current, client_sv
-            )
+            diff = await loop.run_in_executor(None, _diff_state, current, client_sv)
         except Exception as exc:
             logger.warning(
                 "WS: state diff failed, sending full state",
@@ -318,8 +341,14 @@ class DocumentConsumer(AsyncWebsocketConsumer):
             diff = current
         # Only send if there is meaningful content (pycrdt empty state = 2 bytes)
         if diff and len(diff) > 2:
-            response = bytes([MSG_SYNC_STEP2]) + diff
-            await self.send(bytes_data=response)
+            await self.send(bytes_data=bytes([MSG_SYNC_STEP2]) + diff)
+
+        # Reverse direction: ask the client for what the server is missing.
+        try:
+            sv = await loop.run_in_executor(None, _state_vector, current)
+        except Exception:
+            sv = b""
+        await self.send(bytes_data=bytes([MSG_SYNC_STEP1]) + sv)
 
     async def _handle_update(self, update: bytes):
         """
@@ -349,30 +378,30 @@ class DocumentConsumer(AsyncWebsocketConsumer):
             self.role = new_role
 
         # ── REAL CRDT MERGE (pycrdt) ───────────────────────────────────────
-        current = _ydocs.get(self.doc_id, b"")
-        try:
-            new_state = await asyncio.get_event_loop().run_in_executor(
-                None, _apply_update_to_state, current, update
-            )
-        except Exception as exc:
-            logger.error(
-                "WS: CRDT merge failed — dropping update",
-                extra={"doc_id": self.doc_id, "error": str(exc)},
-                exc_info=True,
-            )
-            return
-        _ydocs[self.doc_id] = new_state
+        async with _get_doc_lock(self.doc_id):
+            current = _ydocs.get(self.doc_id, b"")
+            try:
+                new_state = await asyncio.get_running_loop().run_in_executor(
+                    None, _apply_update_to_state, current, update
+                )
+            except Exception as exc:
+                logger.error(
+                    "WS: CRDT merge failed — dropping update",
+                    extra={"doc_id": self.doc_id, "error": str(exc)},
+                    exc_info=True,
+                )
+                return
+            _ydocs[self.doc_id] = new_state
+            try:
+                await self._redis.set(
+                    YDOC_REDIS_KEY.format(doc_id=self.doc_id), new_state, ex=YDOC_TTL
+                )
+            except Exception as e:
+                logger.warning(
+                    "WS: Redis cache update failed",
+                    extra={"doc_id": self.doc_id, "error": str(e)},
+                )
         # ──────────────────────────────────────────────────────────────────
-
-        # Cache in Redis (best-effort)
-        redis_key = YDOC_REDIS_KEY.format(doc_id=self.doc_id)
-        try:
-            await self._redis.set(redis_key, new_state, ex=YDOC_TTL)
-        except Exception as e:
-            logger.warning(
-                "WS: Redis cache update failed",
-                extra={"doc_id": self.doc_id, "error": str(e)},
-            )
 
         # Broadcast raw update to peers (they apply it on their own Y.Doc).
         # Encode bytes as a list of ints so the payload is JSON-safe regardless
@@ -455,7 +484,9 @@ class DocumentConsumer(AsyncWebsocketConsumer):
             task = _flush_tasks.pop(self.doc_id, None)
             if task and not task.done():
                 task.cancel()
-            encoded_state = _ydocs.pop(self.doc_id, b"")
+            async with _get_doc_lock(self.doc_id):
+                encoded_state = _ydocs.pop(self.doc_id, b"")
+            _doc_locks.pop(self.doc_id, None)
             if encoded_state:
                 await persistence_module.flush_to_db(
                     self.doc_id, encoded_state, redis_client=self._redis

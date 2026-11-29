@@ -401,3 +401,169 @@ async def test_sync_step1_receives_response(user, document):
     finally:
         # Clean up seeded state so it doesn't bleed into other tests
         _ydocs.pop(document.id, None)
+
+
+# ---------------------------------------------------------------------------
+# Concurrency / lost-update tests
+# ---------------------------------------------------------------------------
+
+
+async def _wait_for(pred, timeout=5.0):
+    import time
+
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return True
+        await asyncio.sleep(0.05)
+    return False
+
+
+def _text_of(state: bytes) -> str:
+    import pycrdt
+
+    if not state:
+        return ""
+    d = pycrdt.Doc()
+    try:
+        d.apply_update(state)
+    except ValueError:
+        return ""
+    return str(d.get("quill", type=pycrdt.Text))
+
+
+def _make_update(label: str) -> bytes:
+    import pycrdt
+
+    d = pycrdt.Doc()  # independent client => truly concurrent with the others
+    t = d.get("quill", type=pycrdt.Text)
+    with d.transaction():
+        t += label
+    return bytes(d.get_update())
+
+
+import asyncio
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_simultaneous_updates_are_all_merged(user, editor_user, document):
+    """
+    Two editors sending 15 updates each simultaneously must all be present
+    in the merged CRDT state — no lost updates due to read-modify-write races.
+    This test FAILS on the current code (no lock) and PASSES after the fix.
+    """
+    from unittest.mock import patch
+
+    from apps.collaboration.consumers import _ydocs
+
+    fake_redis = _fake_redis()
+    if fake_redis is None:
+        pytest.skip("fakeredis not installed")
+
+    a_labels = [f"[A{i}]" for i in range(15)]
+    b_labels = [f"[B{i}]" for i in range(15)]
+
+    try:
+        with patch(
+            "apps.collaboration.consumers._get_redis", return_value=fake_redis
+        ), patch(
+            "core.rate_limiting.TokenBucket", return_value=_mock_rate_limiter()
+        ), patch(
+            "core.rate_limiting.get_redis_client"
+        ):
+            a = _make_communicator(user=user, doc_uuid=document.uuid)
+            b = _make_communicator(user=editor_user, doc_uuid=document.uuid)
+            assert (await a.connect())[0] and (await b.connect())[0]
+
+            await asyncio.gather(
+                *(
+                    a.send_to(bytes_data=bytes([0x02]) + _make_update(l))
+                    for l in a_labels
+                ),
+                *(
+                    b.send_to(bytes_data=bytes([0x02]) + _make_update(l))
+                    for l in b_labels
+                ),
+            )
+
+            expected = a_labels + b_labels
+            ok = await _wait_for(
+                lambda: document.id in _ydocs
+                and all(l in _text_of(_ydocs[document.id]) for l in expected)
+            )
+            merged = _text_of(_ydocs[document.id]) if document.id in _ydocs else ""
+            assert ok, f"lost updates; merged text was: {merged!r}"
+
+            await a.disconnect()
+            await b.disconnect()
+    finally:
+        _ydocs.pop(document.id, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_sync_is_bidirectional(user, document):
+    """
+    After the fix, _handle_sync_step1 sends a SYNC2 diff to the client AND
+    then sends a SYNC1 (server's state vector) asking the client for what the
+    server lacks. This test FAILS on the current code (server never asks back).
+    """
+    from unittest.mock import patch
+
+    import pycrdt
+
+    from apps.collaboration.consumers import _ydocs
+
+    fake_redis = _fake_redis()
+    if fake_redis is None:
+        pytest.skip("fakeredis not installed")
+
+    _ydocs[document.id] = _make_update("server-")  # server already has this
+    client_doc = pycrdt.Doc()  # client has an offline edit
+    with client_doc.transaction():
+        client_doc.get("quill", type=pycrdt.Text).__iadd__("client-")
+
+    try:
+        with patch(
+            "apps.collaboration.consumers._get_redis", return_value=fake_redis
+        ), patch(
+            "core.rate_limiting.TokenBucket", return_value=_mock_rate_limiter()
+        ), patch(
+            "core.rate_limiting.get_redis_client"
+        ):
+            c = _make_communicator(user=user, doc_uuid=document.uuid)
+            assert (await c.connect())[0]
+
+            async def next_binary():
+                for _ in range(8):
+                    out = await c.receive_output()
+                    if out.get("bytes") is not None:
+                        return out["bytes"]
+                raise AssertionError("no binary frame received")
+
+            # Step 9 on connect: server sends full state as SYNC2
+            assert (await next_binary())[0] == 0x01  # initial SYNC2 on connect
+
+            # Client sends SYNC1 with its own state vector
+            await c.send_to(bytes_data=bytes([0x00]) + bytes(client_doc.get_state()))
+
+            # Server should reply with SYNC2 (what client is missing)
+            assert (await next_binary())[0] == 0x01  # server -> client diff
+
+            # Server should ALSO send SYNC1 asking what it is missing
+            sv_frame = await next_binary()
+            assert sv_frame[0] == 0x00, (
+                f"Expected SYNC1 (0x00) from server, got 0x{sv_frame[0]:02x}. "
+                "Bidirectional sync not implemented yet."
+            )
+
+            # Client replies with what server lacked
+            await c.send_to(
+                bytes_data=bytes([0x01]) + bytes(client_doc.get_update(sv_frame[1:]))
+            )
+            assert await _wait_for(lambda: "client-" in _text_of(_ydocs[document.id]))
+            assert "server-" in _text_of(_ydocs[document.id])
+            await c.disconnect()
+    finally:
+        _ydocs.pop(document.id, None)
