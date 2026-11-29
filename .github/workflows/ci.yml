@@ -93,7 +93,7 @@ jobs:
           python-version: "3.13"
 
       - name: Install lint tools
-        run: pip install flake8 black isort
+        run: pip install flake8 "black==24.10.0" isort
 
       - name: Check formatting (black)
         run: black --check apps/ core/ doc_editor/
