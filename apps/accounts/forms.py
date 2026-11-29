@@ -42,9 +42,7 @@ class RegistrationForm(UserCreationForm):
         """Reject usernames that differ only in case (e.g. 'Admin' when 'admin' exists)."""
         username = self.cleaned_data.get("username", "").strip()
         if User.objects.filter(username__iexact=username).exists():
-            raise forms.ValidationError(
-                "A user with that username already exists."
-            )
+            raise forms.ValidationError("A user with that username already exists.")
         return username
 
     def clean_email(self) -> str:
