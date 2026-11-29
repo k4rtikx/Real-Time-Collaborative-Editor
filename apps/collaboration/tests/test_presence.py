@@ -8,6 +8,7 @@ import pytest
 import pytest_asyncio
 
 try:
+    import fakeredis
     import fakeredis.aioredis as fake_aioredis
 
     HAS_FAKEREDIS = True
@@ -21,7 +22,7 @@ pytestmark = pytest.mark.skipif(not HAS_FAKEREDIS, reason="fakeredis not install
 @pytest_asyncio.fixture
 async def redis():
     """Return a fake async Redis client."""
-    server = fake_aioredis.FakeServer()
+    server = fakeredis.FakeServer()
     client = fake_aioredis.FakeRedis(server=server)
     yield client
     await client.aclose()

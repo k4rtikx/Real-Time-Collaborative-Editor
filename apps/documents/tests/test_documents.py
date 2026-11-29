@@ -6,7 +6,11 @@ from django.contrib.auth import get_user_model
 from django.test import Client, TestCase
 
 from apps.documents.models import DocumentPermission
-from apps.documents.permissions import get_user_role, has_edit_permission, has_view_permission
+from apps.documents.permissions import (
+    get_user_role,
+    has_edit_permission,
+    has_view_permission,
+)
 from apps.documents.services import create_document, revoke_permission, share_document
 
 User = get_user_model()

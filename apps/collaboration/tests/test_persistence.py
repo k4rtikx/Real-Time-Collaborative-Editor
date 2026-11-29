@@ -113,6 +113,7 @@ async def test_load_from_db_returns_none_for_no_state(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
 async def test_load_from_db_returns_none_for_missing_doc():
     """load_from_db should return None for non-existent doc_id."""
     from apps.collaboration.persistence import load_from_db
