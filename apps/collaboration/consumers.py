@@ -22,12 +22,19 @@ Authorization:
         4029 – Rate limit exceeded
 
 Persistence:
-    Yjs state is flushed to PostgreSQL every FLUSH_INTERVAL seconds
-    or immediately when the last client disconnects from a document.
+    Yjs state is flushed to PostgreSQL on a *throttle* timer (fires FLUSH_INTERVAL
+    seconds after the first unsaved edit, never reset by further edits).
+    Also flushed immediately when the last client disconnects.
+    Flushes are CRDT-merge writes: a stale flush can never remove a newer edit.
+
+Durability:
+    Un-flushed state is tracked in a Redis dirty set (DIRTY_SET_KEY).
+    Redis runs with AOF (appendonly) so it survives a container restart.
+    On startup, persistence_supervisor() flushes anything left in the dirty set.
 
 CRDT:
     Uses pycrdt (server-side Yjs) to properly merge updates.
-    State is kept in _ydocs as encoded bytes (Y.Doc.get_state()).
+    State is kept in _ydocs as encoded bytes (Y.Doc.get_update()).
     Incoming updates are applied with Y.Doc.apply_update() so the
     server always holds a valid merged CRDT state.
 """
@@ -44,6 +51,7 @@ from typing import Optional
 
 from asgiref.sync import sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
+from channels.layers import get_channel_layer
 
 from apps.collaboration import persistence as persistence_module
 from apps.collaboration.presence import PresenceManager
@@ -59,32 +67,69 @@ MSG_UPDATE = 2
 MSG_AWARENESS = 3
 
 MAX_PAYLOAD_BYTES = 1_048_576  # 1 MB
-FLUSH_INTERVAL = 30  # seconds between debounced DB flushes
+FLUSH_INTERVAL = 30  # seconds between throttled DB flushes
 AUTO_SNAPSHOT_EVERY = 100  # Yjs updates between auto-snapshots
 WS_RATE_CAPACITY = 60.0  # token-bucket capacity per connection
 WS_RATE_REFILL = 20.0  # tokens/second refill rate
 HEARTBEAT_INTERVAL = 20  # seconds between presence heartbeats
 PERMISSION_RECHECK = 60  # seconds between permission re-validation
+RECOVERY_INTERVAL = 15  # seconds between dirty-set sweeps
+RETRY_DELAYS = (2, 5, 15, 30, 60)  # in-process retry schedule
 
-YDOC_REDIS_KEY = "collabedit:ydoc:{doc_id}"
-YDOC_TTL = 86400  # 24 hours
+YDOC_REDIS_KEY = persistence_module.YDOC_REDIS_KEY
+YDOC_TTL = persistence_module.YDOC_TTL
+DIRTY_SET_KEY = persistence_module.DIRTY_SET_KEY
 
 # ---------------------------------------------------------------------------
 # Module-level shared state (per ASGI worker process)
 # ---------------------------------------------------------------------------
-# In a multi-worker deployment the encoded state is loaded from Redis/DB on
-# each worker's first connection so workers stay consistent via Redis.
 _ydocs: dict[int, bytes] = {}
 _flush_tasks: dict[int, asyncio.Task] = {}
 _doc_locks: dict[int, asyncio.Lock] = {}
 
+_update_seq: dict[int, int] = {}  # bumped on every applied update
+_flushed_seq: dict[int, int] = {}  # highest seq committed to PostgreSQL
+_flush_locks: dict[int, asyncio.Lock] = {}
+_doc_rooms: dict[int, str] = {}  # doc_id -> channel group (for acks)
+_background_tasks: set[asyncio.Task] = set()
+
+
+# ---------------------------------------------------------------------------
+# Lock / helper factories
+# ---------------------------------------------------------------------------
+
 
 def _get_doc_lock(doc_id: int) -> asyncio.Lock:
-    # No await between get and set, so this is safe on one event loop.
     lock = _doc_locks.get(doc_id)
     if lock is None:
         lock = _doc_locks[doc_id] = asyncio.Lock()
     return lock
+
+
+def _get_flush_lock(doc_id: int) -> asyncio.Lock:
+    lock = _flush_locks.get(doc_id)
+    if lock is None:
+        lock = _flush_locks[doc_id] = asyncio.Lock()
+    return lock
+
+
+def _forget_doc(doc_id: int) -> None:
+    """Remove all per-doc state from every module-level dict."""
+    for d in (_ydocs, _update_seq, _flushed_seq, _doc_rooms, _doc_locks, _flush_locks):
+        d.pop(doc_id, None)
+
+
+def _spawn(coro) -> asyncio.Task:
+    """Create a task and keep a reference so it isn't GC'd before it finishes."""
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+
+# ---------------------------------------------------------------------------
+# Rate limiter stub
+# ---------------------------------------------------------------------------
 
 
 class _NoopRateLimiter:
@@ -105,6 +150,8 @@ def _get_redis():
 # ---------------------------------------------------------------------------
 # pycrdt helpers
 # ---------------------------------------------------------------------------
+
+
 def _apply_update_to_state(current_state: bytes, update: bytes) -> bytes:
     """
     Apply a Yjs binary update to an existing encoded state and return the
@@ -132,10 +179,8 @@ def _diff_state(current_state: bytes, client_sv: bytes) -> bytes:
     if current_state:
         doc.apply_update(current_state)
     try:
-        # client_sv is a state vector (bytes from Y.encodeStateVector on the client)
         return bytes(doc.get_update(client_sv))
     except Exception:
-        # Unreadable state vector — send full state
         return bytes(doc.get_update())
 
 
@@ -150,8 +195,147 @@ def _state_vector(current_state: bytes) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# Flush helpers (module-level, shared by consumer + recovery + shutdown)
+# ---------------------------------------------------------------------------
+
+
+async def _notify(doc_id: int, status: str, dirty: bool) -> None:
+    """Broadcast a persisted-ack to all clients in the document's channel group."""
+    room = _doc_rooms.get(doc_id)
+    layer = get_channel_layer()
+    if room and layer:
+        try:
+            await layer.group_send(
+                room,
+                {"type": "doc.persisted", "status": status, "dirty": dirty},
+            )
+        except Exception:
+            logger.warning("persist ack failed", extra={"doc_id": doc_id})
+
+
+async def flush_doc(doc_id: int, redis_client) -> bool:
+    """
+    One flush attempt. Returns True when the DB is up to date (or nothing to do).
+
+    Serialises with a per-doc flush lock so two concurrent callers never race.
+    Redis state management happens inside the doc lock for a consistent snapshot.
+    """
+    async with _get_flush_lock(doc_id):  # never two flushes at once
+        async with _get_doc_lock(doc_id):  # consistent (state, seq) pair
+            state = _ydocs.get(doc_id, b"")
+            seq = _update_seq.get(doc_id, 0)
+        if not state or seq <= _flushed_seq.get(doc_id, 0):
+            return True  # nothing to flush
+
+        # redis_client=None: Redis is managed here, under the flush lock
+        if not await persistence_module.flush_to_db(doc_id, state, redis_client=None):
+            return False
+        _flushed_seq[doc_id] = seq
+
+        async with _get_doc_lock(doc_id):
+            clean = _update_seq.get(doc_id, 0) == seq  # nothing arrived mid-flush
+            if clean:
+                try:
+                    pipe = redis_client.pipeline()
+                    pipe.zrem(DIRTY_SET_KEY, str(doc_id))
+                    pipe.expire(YDOC_REDIS_KEY.format(doc_id=doc_id), YDOC_TTL)
+                    await pipe.execute()
+                except Exception:
+                    logger.warning(
+                        "clearing dirty marker failed", extra={"doc_id": doc_id}
+                    )
+        await _notify(doc_id, "saved", dirty=not clean)
+        return True
+
+
+async def flush_with_retry(doc_id: int, redis_client) -> bool:
+    """Retry flush_doc with exponential backoff. Called as a detached task."""
+    for delay in (0, *RETRY_DELAYS):
+        if delay:
+            await asyncio.sleep(delay)
+        if await flush_doc(doc_id, redis_client):
+            return True
+    logger.error(
+        "flush: giving up in-process; state kept in memory + Redis dirty set",
+        extra={"doc_id": doc_id},
+    )
+    await _notify(doc_id, "failed", dirty=True)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Recovery + shutdown (called from asgi.py lifespan hooks)
+# ---------------------------------------------------------------------------
+
+
+async def recover_dirty_docs(redis_client, min_age: float = 0.0) -> int:
+    """
+    Flush every doc in the Redis dirty set older than min_age seconds.
+    Returns the count of successfully recovered documents.
+    """
+    raw_ids = await redis_client.zrangebyscore(DIRTY_SET_KEY, 0, time.time() - min_age)
+    recovered = 0
+    for raw in raw_ids:
+        doc_id = int(raw)
+        key = YDOC_REDIS_KEY.format(doc_id=doc_id)
+        if doc_id in _ydocs:  # live in this process
+            ok = await flush_doc(doc_id, redis_client)
+        else:  # orphaned by a crash / restart
+            state = await redis_client.get(key)
+            if not state:
+                logger.error(
+                    "recover: dirty doc has no cached state (evicted?) — "
+                    "possible data loss",
+                    extra={"doc_id": doc_id},
+                )
+                await redis_client.zrem(DIRTY_SET_KEY, raw)
+                continue
+            ok = await persistence_module.flush_to_db(doc_id, bytes(state))
+            if ok:
+                await redis_client.zrem(DIRTY_SET_KEY, raw)
+                await redis_client.expire(key, YDOC_TTL)
+        recovered += bool(ok)
+    return recovered
+
+
+async def persistence_supervisor() -> None:
+    """
+    Long-running task started by ASGI lifespan.startup.
+    - Runs startup recovery immediately.
+    - Periodically sweeps the dirty set for docs older than 2×FLUSH_INTERVAL.
+    """
+    redis_client = _get_redis()
+    try:
+        await recover_dirty_docs(redis_client, min_age=0)  # startup recovery
+    except Exception:
+        logger.exception("startup recovery failed")
+    while True:
+        await asyncio.sleep(RECOVERY_INTERVAL)
+        try:
+            await recover_dirty_docs(redis_client, min_age=FLUSH_INTERVAL * 2)
+        except Exception:
+            logger.exception("recovery sweep failed")
+
+
+async def flush_all_dirty() -> None:
+    """
+    Called by ASGI lifespan.shutdown.
+    Flushes every in-memory doc and waits for all detached background tasks.
+    """
+    redis_client = _get_redis()
+    await asyncio.gather(
+        *(flush_doc(d, redis_client) for d in list(_ydocs)),
+        return_exceptions=True,
+    )
+    if _background_tasks:
+        await asyncio.wait(list(_background_tasks), timeout=10)
+
+
+# ---------------------------------------------------------------------------
 # Consumer
 # ---------------------------------------------------------------------------
+
+
 class DocumentConsumer(AsyncWebsocketConsumer):
     """
     Real-time collaborative document WebSocket consumer.
@@ -210,31 +394,24 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         # 6. Join channel group
         await self.channel_layer.group_add(self.room_name, self.channel_name)
 
+        # 6b. Register room for ack broadcasts
+        _doc_rooms[self.doc_id] = self.room_name
+
         # 7. Register presence
         await self._presence.add_connection(self.doc_id, self.conn_id, user)
         await self._broadcast_presence()
 
-        # 8. Load Yjs state.
-        # IMPORTANT: Do NOT overwrite an already-populated in-memory state.
-        # If another connection on this process already has the latest merged
-        # state in _ydocs, using it is correct and avoids resetting everyone's
-        # CRDT to a stale Redis/DB snapshot taken before the last flush.
+        # 8. Load Yjs state (inside lock so two simultaneous first-connects don't race)
         async with _get_doc_lock(self.doc_id):
             if not _ydocs.get(self.doc_id):
                 _ydocs[self.doc_id] = await self._load_ydoc_state()
             encoded_state = _ydocs[self.doc_id]
 
         # 9. Send the full current state to the new client so it can catch up.
-        # Always send MSG_SYNC_STEP2 on connect so the client knows the server
-        # is ready; the client guards against zero-length data before applying.
-        # The client will ALSO send MSG_SYNC1 (its state vector) in onopen and
-        # we respond with the incremental diff — sending the full state here is
-        # a belt-and-braces initial sync for clients that join late.
         sync_msg = bytes([MSG_SYNC_STEP2]) + (encoded_state or b"")
         await self.send(bytes_data=sync_msg)
 
-        # 10. Rate limiter (per-user key, not per-connection, to prevent bypass)
-        # Respects RATE_LIMIT_ENABLED so tests that set it False skip Redis calls.
+        # 10. Rate limiter
         from django.conf import settings
 
         if getattr(settings, "RATE_LIMIT_ENABLED", True):
@@ -247,7 +424,6 @@ class DocumentConsumer(AsyncWebsocketConsumer):
                 key_prefix="ws_user",
             )
         else:
-            # No-op limiter: always permit, no Redis connection needed
             self._ws_limiter = _NoopRateLimiter()
         self._rate_key = f"uid:{user.id}:doc:{self.doc_id}"
 
@@ -285,7 +461,7 @@ class DocumentConsumer(AsyncWebsocketConsumer):
             await self.close(code=4008)
             return
 
-        # Rate limit — keyed per user+document to prevent multi-tab bypass
+        # Rate limit
         allowed, retry_after = self._ws_limiter.is_allowed(self._rate_key)
         if not allowed:
             logger.warning(
@@ -305,7 +481,7 @@ class DocumentConsumer(AsyncWebsocketConsumer):
             await self._handle_sync_step1(payload)
         elif msg_type == MSG_SYNC_STEP2:
             # Client answering our SYNC1 with what we were missing.
-            if self.role != "viewer":  # viewers are read-only: ignore, don't kick
+            if self.role != "viewer":
                 await self._handle_update(payload)
         elif msg_type == MSG_UPDATE:
             await self._handle_update(payload)
@@ -323,10 +499,8 @@ class DocumentConsumer(AsyncWebsocketConsumer):
     async def _handle_sync_step1(self, client_sv: bytes):
         """
         Client sent its state vector.
-        1. Respond with only the updates the client is missing (SYNC2 diff).
-        2. Ask the client for what the server is missing (send our SYNC1).
-        Only send MSG_SYNC2 if the diff is non-trivial (> 2 bytes) to avoid
-        sending the client an empty/no-op update that some Yjs versions reject.
+        1. Reply with the diff the client is missing (SYNC2).
+        2. Send our own state vector asking client for what we lack (SYNC1).
         """
         async with _get_doc_lock(self.doc_id):
             current = _ydocs.get(self.doc_id, b"")
@@ -339,7 +513,6 @@ class DocumentConsumer(AsyncWebsocketConsumer):
                 extra={"doc_id": self.doc_id, "error": str(exc)},
             )
             diff = current
-        # Only send if there is meaningful content (pycrdt empty state = 2 bytes)
         if diff and len(diff) > 2:
             await self.send(bytes_data=bytes([MSG_SYNC_STEP2]) + diff)
 
@@ -353,7 +526,7 @@ class DocumentConsumer(AsyncWebsocketConsumer):
     async def _handle_update(self, update: bytes):
         """
         Apply a Yjs update from an Editor, merge into server CRDT state,
-        broadcast to peers, cache in Redis, schedule DB flush.
+        broadcast to peers, mark dirty in Redis, schedule throttled DB flush.
         """
         if self.role == "viewer":
             logger.warning(
@@ -377,7 +550,7 @@ class DocumentConsumer(AsyncWebsocketConsumer):
                 return
             self.role = new_role
 
-        # ── REAL CRDT MERGE (pycrdt) ───────────────────────────────────────
+        # ── REAL CRDT MERGE (pycrdt) + dirty tracking ─────────────────────
         async with _get_doc_lock(self.doc_id):
             current = _ydocs.get(self.doc_id, b"")
             try:
@@ -392,26 +565,32 @@ class DocumentConsumer(AsyncWebsocketConsumer):
                 )
                 return
             _ydocs[self.doc_id] = new_state
+            _update_seq[self.doc_id] = _update_seq.get(self.doc_id, 0) + 1
             try:
-                await self._redis.set(
-                    YDOC_REDIS_KEY.format(doc_id=self.doc_id), new_state, ex=YDOC_TTL
+                pipe = self._redis.pipeline()
+                # No TTL while dirty: volatile-lru can't evict un-flushed state
+                pipe.set(YDOC_REDIS_KEY.format(doc_id=self.doc_id), new_state)
+                # nx=True preserves the *first* time the doc became dirty
+                pipe.zadd(
+                    DIRTY_SET_KEY,
+                    {str(self.doc_id): time.time()},
+                    nx=True,
                 )
+                await pipe.execute()
             except Exception as e:
                 logger.warning(
-                    "WS: Redis cache update failed",
+                    "WS: Redis dirty-mark failed",
                     extra={"doc_id": self.doc_id, "error": str(e)},
                 )
         # ──────────────────────────────────────────────────────────────────
 
-        # Broadcast raw update to peers (they apply it on their own Y.Doc).
-        # Encode bytes as a list of ints so the payload is JSON-safe regardless
-        # of which channel-layer serialiser (msgpack or JSON) is active.
+        # Broadcast raw update to peers
         await self.channel_layer.group_send(
             self.room_name,
             {"type": "ydoc_update", "update": list(update), "sender": self.conn_id},
         )
 
-        # Debounced flush
+        # Throttled flush: only schedule if no timer is already running
         await self._schedule_flush()
 
         # Auto-snapshot
@@ -436,8 +615,7 @@ class DocumentConsumer(AsyncWebsocketConsumer):
     async def ydoc_update(self, event):
         """Relay a Yjs update to this connection (from another peer)."""
         if event["sender"] == self.conn_id:
-            return  # don't echo back to sender
-        # update is stored as a list of ints (JSON-safe); convert back to bytes
+            return
         update_bytes = bytes(event["update"])
         msg = bytes([MSG_UPDATE]) + update_bytes
         await self.send(bytes_data=msg)
@@ -461,6 +639,18 @@ class DocumentConsumer(AsyncWebsocketConsumer):
             )
         )
 
+    async def doc_persisted(self, event):
+        """Notify client that the DB write committed (or failed)."""
+        await self.send(
+            text_data=json.dumps(
+                {
+                    "type": "persisted",
+                    "status": event["status"],
+                    "dirty": event["dirty"],
+                }
+            )
+        )
+
     async def permission_revoked(self, event):
         """Server-initiated permission revocation for this connection."""
         await self.close(code=4003)
@@ -479,21 +669,25 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         # Remove from presence; get remaining count
         remaining = await self._presence.remove_connection(self.doc_id, self.conn_id)
 
-        # Only cancel the flush task if no connections remain
         if remaining == 0:
+            # Cancel the throttle timer (only ever cancels the sleep, not a DB write)
             task = _flush_tasks.pop(self.doc_id, None)
             if task and not task.done():
                 task.cancel()
-            async with _get_doc_lock(self.doc_id):
-                encoded_state = _ydocs.pop(self.doc_id, b"")
-            _doc_locks.pop(self.doc_id, None)
-            if encoded_state:
-                await persistence_module.flush_to_db(
-                    self.doc_id, encoded_state, redis_client=self._redis
+
+            # Flush first, then decide whether to discard state
+            if await flush_doc(self.doc_id, self._redis):
+                async with _get_doc_lock(self.doc_id):
+                    if _update_seq.get(self.doc_id, 0) == _flushed_seq.get(
+                        self.doc_id, 0
+                    ):
+                        _forget_doc(self.doc_id)
+            else:
+                logger.error(
+                    "WS: last-disconnect flush failed; keeping state in memory",
+                    extra={"doc_id": self.doc_id},
                 )
-        else:
-            # Other connections remain — keep flush task running
-            pass
+                _spawn(flush_with_retry(self.doc_id, self._redis))
 
         await self._broadcast_presence()
         await self.channel_layer.group_discard(self.room_name, self.channel_name)
@@ -510,24 +704,27 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         )
 
     # ------------------------------------------------------------------
-    # Helpers
+    # Flush scheduling (throttle, not debounce)
     # ------------------------------------------------------------------
     async def _schedule_flush(self):
-        """Reset (or start) the debounced flush timer."""
+        """
+        Throttle: fires FLUSH_INTERVAL seconds after the *first* unsaved edit.
+        Does NOT reset when new edits arrive — that is the difference from debounce.
+        """
         existing = _flush_tasks.get(self.doc_id)
         if existing and not existing.done():
-            existing.cancel()
+            return  # timer already running — let it fire
         _flush_tasks[self.doc_id] = asyncio.create_task(self._flush_after_delay())
 
     async def _flush_after_delay(self):
-        """Wait FLUSH_INTERVAL seconds then flush merged state to PostgreSQL."""
+        """Wait then launch a detached flush task (cancelling the timer can't abort a DB write)."""
         await asyncio.sleep(FLUSH_INTERVAL)
-        encoded_state = _ydocs.get(self.doc_id, b"")
-        if encoded_state:
-            await persistence_module.flush_to_db(
-                self.doc_id, encoded_state, redis_client=self._redis
-            )
+        _flush_tasks.pop(self.doc_id, None)
+        _spawn(flush_with_retry(self.doc_id, self._redis))
 
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
     async def _broadcast_presence(self):
         """Broadcast current presence list to all connections in the room."""
         users = await self._presence.get_active_users(self.doc_id)

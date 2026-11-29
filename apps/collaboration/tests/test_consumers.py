@@ -567,3 +567,99 @@ async def test_sync_is_bidirectional(user, document):
             await c.disconnect()
     finally:
         _ydocs.pop(document.id, None)
+
+
+# ---------------------------------------------------------------------------
+# Persistence / durability tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_stale_flush_cannot_overwrite_newer_state(document):
+    """A stale flush arriving after a newer one must not lose data."""
+    from asgiref.sync import sync_to_async
+
+    from apps.collaboration import persistence
+    from apps.documents.models import Document
+
+    a = _make_update("[A]")
+    ab = persistence.merge_states(a, _make_update("[B]"))
+    assert await persistence.flush_to_db(document.id, ab)
+    assert await persistence.flush_to_db(document.id, a)  # stale flush arrives late
+
+    stored = await sync_to_async(
+        lambda: bytes(Document.objects.get(id=document.id).yjs_state)
+    )()
+    assert "[A]" in _text_of(stored) and "[B]" in _text_of(stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_recovery_flushes_orphaned_dirty_doc(document):
+    """Simulates a crash: state + dirty marker in Redis, nothing in process memory."""
+    from asgiref.sync import sync_to_async
+
+    from apps.collaboration import consumers
+    from apps.documents.models import Document
+
+    fake_redis = _fake_redis()
+    if fake_redis is None:
+        pytest.skip("fakeredis not installed")
+
+    consumers._ydocs.pop(document.id, None)
+    await fake_redis.set(
+        consumers.YDOC_REDIS_KEY.format(doc_id=document.id), _make_update("[crash]")
+    )
+    await fake_redis.zadd(consumers.DIRTY_SET_KEY, {str(document.id): 1.0})
+
+    assert await consumers.recover_dirty_docs(fake_redis, min_age=0) == 1
+
+    stored = await sync_to_async(
+        lambda: bytes(Document.objects.get(id=document.id).yjs_state)
+    )()
+    assert "[crash]" in _text_of(stored)
+    assert await fake_redis.zscore(consumers.DIRTY_SET_KEY, str(document.id)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_failed_flush_on_disconnect_keeps_state_and_dirty_marker(user, document):
+    """If the final flush fails, in-memory state is kept and dirty marker stays."""
+    from unittest.mock import AsyncMock, patch
+
+    from apps.collaboration import consumers
+
+    fake_redis = _fake_redis()
+    if fake_redis is None:
+        pytest.skip("fakeredis not installed")
+
+    try:
+        with patch(
+            "apps.collaboration.consumers._get_redis", return_value=fake_redis
+        ), patch(
+            "core.rate_limiting.TokenBucket", return_value=_mock_rate_limiter()
+        ), patch(
+            "core.rate_limiting.get_redis_client"
+        ), patch(
+            "apps.collaboration.persistence.flush_to_db",
+            new=AsyncMock(return_value=False),
+        ):
+            c = _make_communicator(user=user, doc_uuid=document.uuid)
+            assert (await c.connect())[0]
+            await c.send_to(bytes_data=bytes([0x02]) + _make_update("[keep]"))
+            assert await _wait_for(
+                lambda: document.id in consumers._ydocs
+                and "[keep]" in _text_of(consumers._ydocs[document.id])
+            )
+            await c.disconnect()
+
+            assert document.id in consumers._ydocs  # NOT discarded on failed flush
+            assert (
+                await fake_redis.zscore(consumers.DIRTY_SET_KEY, str(document.id))
+                is not None
+            )
+    finally:
+        for t in list(consumers._background_tasks):
+            t.cancel()
+        consumers._forget_doc(document.id)

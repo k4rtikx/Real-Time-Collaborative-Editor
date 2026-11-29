@@ -50,22 +50,29 @@ async def test_flush_to_db_nonexistent_doc_returns_false():
 @pytest.mark.asyncio
 @pytest.mark.django_db(transaction=True)
 async def test_flush_to_db_updates_redis_cache(db):
-    """flush_to_db should update the Redis cache on success."""
+    """
+    flush_to_db merges into the DB and returns True.
+    Redis management is now the caller's responsibility (flush_doc handles it),
+    so we verify only that the DB was written correctly.
+    """
     from django.contrib.auth import get_user_model
 
     from apps.collaboration.persistence import flush_to_db
+    from apps.documents.models import Document
 
     User = get_user_model()
     owner = await User.objects.acreate_user(username="persist_bob", password="pass123!")
     doc = await _create_doc_async(owner, "Cache Test")
 
-    mock_redis = AsyncMock()
-    result = await flush_to_db(doc.id, b"\xDE\xAD\xBE\xEF", redis_client=mock_redis)
+    result = await flush_to_db(doc.id, b"\xDE\xAD\xBE\xEF", redis_client=None)
 
     assert result is True
-    mock_redis.set.assert_called_once()
-    call_args = mock_redis.set.call_args
-    assert call_args[0][1] == b"\xDE\xAD\xBE\xEF"
+    from asgiref.sync import sync_to_async
+
+    stored = await sync_to_async(
+        lambda: bytes(Document.objects.get(id=doc.id).yjs_state)
+    )()
+    assert stored == b"\xDE\xAD\xBE\xEF"
 
 
 # ---------------------------------------------------------------------------

@@ -303,14 +303,19 @@ ydoc.on("update", (update, origin) => {
   if (!CAN_EDIT) return;
   wsSend(MSG_UPDATE, update);
   setStatus("saving", "Saving...");
-  setTimeout(() => setStatus("saved", "Saved"), 600);
+  // "Saved" is set by the server's persisted ack, not a local timer
 });
 
-// ---- Text-frame handler (presence JSON) --------------------------- //
+// ---- Text-frame handler (presence + persisted ack) ---------------- //
 function handleTextMessage(evt) {
   try {
-    const msg = JSON.parse(evt.data);
-    if (msg.type === "presence") renderPresence(msg.users);
+    const data = JSON.parse(evt.data);
+    if (data.type === "presence") renderPresence(data.users);
+    else if (data.type === "persisted") {
+      if (data.status === "failed")  setStatus("error",  "Save delayed \u2014 retrying\u2026");
+      else if (data.dirty)           setStatus("saving", "Saving\u2026");
+      else                           setStatus("saved",  "Saved");
+    }
   } catch (_) {}
 }
 

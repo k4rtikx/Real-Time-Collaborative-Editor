@@ -2,13 +2,14 @@
 Async document persistence — flush Yjs merged state to PostgreSQL.
 
 Design:
-    - Called by DocumentConsumer on a debounced 30-second timer.
-    - Called immediately when the last WebSocket connection disconnects.
+    - Flushes MERGE into the DB (CRDT union) so a stale flush can never remove
+      a newer edit — the state is append-only.
+    - Called by DocumentConsumer on a *throttle* (not debounce) timer, by
+      flush_doc() on disconnect, by recovery, and by ASGI shutdown.
     - Uses select_for_update() inside a *synchronous* transaction wrapped
       with sync_to_async — Django's async ORM does not support atomic()
       context-manager natively in all versions.
-    - Retries up to 3 times on OperationalError with exponential backoff.
-    - Updates Redis cache TTL after a successful flush.
+    - Retries on OperationalError / InterfaceError with exponential backoff.
     - Never crashes the caller — logs errors and returns False on failure.
 """
 
@@ -17,52 +18,63 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from django.utils import timezone
-
 from asgiref.sync import sync_to_async
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
 YDOC_REDIS_KEY = "collabedit:ydoc:{doc_id}"
 YDOC_TTL = 86400  # 24 hours
 MAX_RETRIES = 3
+DIRTY_SET_KEY = "collabedit:dirty_docs"
 
 
-async def flush_to_db(doc_id: int, encoded_state: bytes, redis_client=None) -> bool:
+# ---------------------------------------------------------------------------
+# CRDT merge helper
+# ---------------------------------------------------------------------------
+
+
+def merge_states(a: bytes, b: bytes) -> bytes:
+    """CRDT union of two encoded Yjs states. Can only add data, never remove."""
+    import pycrdt
+
+    doc = pycrdt.Doc()
+    if a:
+        doc.apply_update(a)
+    if b:
+        doc.apply_update(b)
+    return bytes(doc.get_update())
+
+
+# ---------------------------------------------------------------------------
+# Public async API
+# ---------------------------------------------------------------------------
+
+
+async def flush_to_db(
+    doc_id: int,
+    encoded_state: bytes,
+    redis_client=None,
+    merge: bool = True,
+) -> bool:
     """
-    Write the Yjs encoded document state to PostgreSQL.
+    Write (merge) the Yjs encoded document state to PostgreSQL.
 
     Args:
         doc_id:        The Document primary key.
         encoded_state: The Yjs merged state as bytes (from pycrdt Doc.get_update()).
-        redis_client:  Optional async Redis client for cache refresh.
+        redis_client:  Kept for backwards compat; ignored (Redis managed by caller).
+        merge:         If True (default), CRDT-merge with existing DB state so a
+                       stale flush can never overwrite a newer edit.
 
     Returns:
         True if the flush succeeded, False if all retries were exhausted.
     """
     for attempt in range(MAX_RETRIES):
         try:
-            # Run the synchronous DB transaction on the thread pool —
-            # this is the correct way to use Django ORM transactions
-            # from async code without hitting the "async with atomic()" bug.
             await sync_to_async(_sync_flush, thread_sensitive=True)(
-                doc_id, encoded_state
+                doc_id, encoded_state, merge
             )
-
-            # Refresh Redis cache (best-effort)
-            if redis_client is not None:
-                try:
-                    await redis_client.set(
-                        YDOC_REDIS_KEY.format(doc_id=doc_id),
-                        encoded_state,
-                        ex=YDOC_TTL,
-                    )
-                except Exception as redis_err:
-                    logger.warning(
-                        "flush_to_db: Redis cache update failed (non-critical)",
-                        extra={"doc_id": doc_id, "error": str(redis_err)},
-                    )
-
             logger.info(
                 "flush_to_db: succeeded",
                 extra={
@@ -74,10 +86,10 @@ async def flush_to_db(doc_id: int, encoded_state: bytes, redis_client=None) -> b
             return True
 
         except Exception as e:
-            from django.db import OperationalError
+            from django.db import InterfaceError, OperationalError
 
-            is_retryable = isinstance(e, OperationalError)
-            backoff = 2**attempt  # 1s, 2s, 4s
+            is_retryable = isinstance(e, (OperationalError, InterfaceError))
+            backoff = 2**attempt  # 1 s, 2 s, 4 s
 
             logger.warning(
                 "flush_to_db: %s, %s",
@@ -106,23 +118,6 @@ async def flush_to_db(doc_id: int, encoded_state: bytes, redis_client=None) -> b
     return False
 
 
-def _sync_flush(doc_id: int, encoded_state: bytes) -> None:
-    """
-    Synchronous DB write inside a proper Django transaction.
-    Called via sync_to_async so it runs on the thread pool, not the
-    async event loop — this is the safe pattern for atomic() in ASGI.
-    """
-    from django.db import transaction
-
-    from apps.documents.models import Document
-
-    with transaction.atomic():
-        document = Document.objects.select_for_update().get(id=doc_id)
-        document.yjs_state = encoded_state
-        document.updated_at = timezone.now()
-        document.save(update_fields=["yjs_state", "updated_at"])
-
-
 async def load_from_db(doc_id: int) -> bytes | None:
     """
     Load the Yjs encoded state from PostgreSQL.
@@ -138,3 +133,39 @@ async def load_from_db(doc_id: int) -> bytes | None:
     except Document.DoesNotExist:
         logger.warning("load_from_db: Document not found", extra={"doc_id": doc_id})
         return None
+
+
+# ---------------------------------------------------------------------------
+# Synchronous DB helper (runs on thread pool via sync_to_async)
+# ---------------------------------------------------------------------------
+
+
+def _sync_flush(doc_id: int, encoded_state: bytes, merge: bool = True) -> None:
+    """
+    Synchronous DB write inside a proper Django transaction.
+    Called via sync_to_async so it runs on the thread pool, not the
+    async event loop — this is the safe pattern for atomic() in ASGI.
+
+    When merge=True, CRDT-merges with any existing DB state so that
+    a stale flush arriving after a newer one cannot lose data.
+    """
+    from django.db import close_old_connections, transaction
+
+    from apps.documents.models import Document
+
+    close_old_connections()  # drop dead connection after a DB restart
+
+    with transaction.atomic():
+        document = Document.objects.select_for_update().get(id=doc_id)
+        new_state = encoded_state
+        if merge and document.yjs_state:
+            try:
+                new_state = merge_states(bytes(document.yjs_state), encoded_state)
+            except Exception:
+                logger.exception(
+                    "flush: merge failed, writing incoming state",
+                    extra={"doc_id": doc_id},
+                )
+        document.yjs_state = new_state
+        document.updated_at = timezone.now()
+        document.save(update_fields=["yjs_state", "updated_at"])
