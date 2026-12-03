@@ -5,8 +5,9 @@ Protocol: y-websocket binary protocol.
 Message type byte (first byte of every message):
     0  = Sync Step 1  (client sends its state vector; server responds with missing updates)
     1  = Sync Step 2  (server sends updates the client is missing)
-    2  = Yjs Update   (a document delta – Editor-only)
-    3  = Awareness    (cursor/selection metadata – all roles)
+    2  = Yjs Update    (a document delta – Editor-only)
+    3  = Awareness     (cursor/selection metadata – all roles)
+    4  = Persisted Ack (server sends committed state vector to clients)
 
 Authentication:
     Handled by AuthMiddlewareStack before connect().
@@ -65,6 +66,7 @@ MSG_SYNC_STEP1 = 0
 MSG_SYNC_STEP2 = 1
 MSG_UPDATE = 2
 MSG_AWARENESS = 3
+MSG_PERSISTED = 4
 
 MAX_PAYLOAD_BYTES = 1_048_576  # 1 MB
 FLUSH_INTERVAL = 30  # seconds between throttled DB flushes
@@ -89,6 +91,7 @@ _doc_locks: dict[int, asyncio.Lock] = {}
 
 _update_seq: dict[int, int] = {}  # bumped on every applied update
 _flushed_seq: dict[int, int] = {}  # highest seq committed to PostgreSQL
+_persisted_sv: dict[int, bytes] = {}  # last state vector known committed to PostgreSQL
 _flush_locks: dict[int, asyncio.Lock] = {}
 _doc_rooms: dict[int, str] = {}  # doc_id -> channel group (for acks)
 _background_tasks: set[asyncio.Task] = set()
@@ -115,7 +118,15 @@ def _get_flush_lock(doc_id: int) -> asyncio.Lock:
 
 def _forget_doc(doc_id: int) -> None:
     """Remove all per-doc state from every module-level dict."""
-    for d in (_ydocs, _update_seq, _flushed_seq, _doc_rooms, _doc_locks, _flush_locks):
+    for d in (
+        _ydocs,
+        _update_seq,
+        _flushed_seq,
+        _persisted_sv,
+        _doc_rooms,
+        _doc_locks,
+        _flush_locks,
+    ):
         d.pop(doc_id, None)
 
 
@@ -199,21 +210,24 @@ def _state_vector(current_state: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-async def _notify(doc_id: int, status: str, dirty: bool) -> None:
+async def _notify(doc_id: int, status: str, sv: bytes | None = None) -> None:
     """Broadcast a persisted-ack to all clients in the document's channel group."""
-    room = _doc_rooms.get(doc_id)
-    layer = get_channel_layer()
+    room, layer = _doc_rooms.get(doc_id), get_channel_layer()
     if room and layer:
         try:
             await layer.group_send(
                 room,
-                {"type": "doc.persisted", "status": status, "dirty": dirty},
+                {
+                    "type": "doc.persisted",
+                    "status": status,
+                    "sv": list(sv or b""),
+                },
             )
         except Exception:
             logger.warning("persist ack failed", extra={"doc_id": doc_id})
 
 
-async def flush_doc(doc_id: int, redis_client) -> bool:
+async def flush_doc(doc_id: int, redis_client, force: bool = False) -> bool:
     """
     One flush attempt. Returns True when the DB is up to date (or nothing to do).
 
@@ -224,13 +238,20 @@ async def flush_doc(doc_id: int, redis_client) -> bool:
         async with _get_doc_lock(doc_id):  # consistent (state, seq) pair
             state = _ydocs.get(doc_id, b"")
             seq = _update_seq.get(doc_id, 0)
-        if not state or seq <= _flushed_seq.get(doc_id, 0):
+        if not force and (not state or seq <= _flushed_seq.get(doc_id, 0)):
             return True  # nothing to flush
 
         # redis_client=None: Redis is managed here, under the flush lock
-        if not await persistence_module.flush_to_db(doc_id, state, redis_client=None):
+        if state and not await persistence_module.flush_to_db(
+            doc_id, state, redis_client=None
+        ):
             return False
-        _flushed_seq[doc_id] = seq
+        _flushed_seq[doc_id] = max(_flushed_seq.get(doc_id, 0), seq)
+
+        sv = await asyncio.get_running_loop().run_in_executor(
+            None, _state_vector, state
+        )
+        _persisted_sv[doc_id] = sv
 
         async with _get_doc_lock(doc_id):
             clean = _update_seq.get(doc_id, 0) == seq  # nothing arrived mid-flush
@@ -244,22 +265,22 @@ async def flush_doc(doc_id: int, redis_client) -> bool:
                     logger.warning(
                         "clearing dirty marker failed", extra={"doc_id": doc_id}
                     )
-        await _notify(doc_id, "saved", dirty=not clean)
+        await _notify(doc_id, "saved", sv)
         return True
 
 
-async def flush_with_retry(doc_id: int, redis_client) -> bool:
+async def flush_with_retry(doc_id: int, redis_client, force: bool = False) -> bool:
     """Retry flush_doc with exponential backoff. Called as a detached task."""
     for delay in (0, *RETRY_DELAYS):
         if delay:
             await asyncio.sleep(delay)
-        if await flush_doc(doc_id, redis_client):
+        if await flush_doc(doc_id, redis_client, force=force):
             return True
     logger.error(
         "flush: giving up in-process; state kept in memory + Redis dirty set",
         extra={"doc_id": doc_id},
     )
-    await _notify(doc_id, "failed", dirty=True)
+    await _notify(doc_id, "failed")
     return False
 
 
@@ -523,6 +544,13 @@ class DocumentConsumer(AsyncWebsocketConsumer):
             sv = b""
         await self.send(bytes_data=bytes([MSG_SYNC_STEP1]) + sv)
 
+        # Tell late joiners where persistence stands, or establish a baseline.
+        known = _persisted_sv.get(self.doc_id)
+        if known is not None:
+            await self.send(bytes_data=bytes([MSG_PERSISTED]) + known)
+        else:  # first session for this doc in this process: establish a baseline
+            _spawn(flush_with_retry(self.doc_id, self._redis, force=True))
+
     async def _handle_update(self, update: bytes):
         """
         Apply a Yjs update from an Editor, merge into server CRDT state,
@@ -640,16 +668,11 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         )
 
     async def doc_persisted(self, event):
-        """Notify client that the DB write committed (or failed)."""
-        await self.send(
-            text_data=json.dumps(
-                {
-                    "type": "persisted",
-                    "status": event["status"],
-                    "dirty": event["dirty"],
-                }
-            )
-        )
+        """Notify client that the DB write committed (binary SV) or failed."""
+        if event["status"] == "saved":
+            await self.send(bytes_data=bytes([MSG_PERSISTED]) + bytes(event["sv"]))
+        else:
+            await self.send(text_data=json.dumps({"type": "persist_failed"}))
 
     async def permission_revoked(self, event):
         """Server-initiated permission revocation for this connection."""

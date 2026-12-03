@@ -4,8 +4,6 @@ Persistence layer tests.
 Tests flush_to_db and load_from_db with mocked database and Redis.
 """
 
-from unittest.mock import AsyncMock
-
 import pytest
 
 # ---------------------------------------------------------------------------

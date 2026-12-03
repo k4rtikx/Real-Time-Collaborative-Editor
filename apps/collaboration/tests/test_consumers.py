@@ -10,6 +10,8 @@ return a fakeredis async client so no live Redis is required.
 
 from __future__ import annotations
 
+import asyncio
+
 from django.contrib.auth import get_user_model
 
 import pytest
@@ -399,8 +401,15 @@ async def test_sync_step1_receives_response(user, document):
 
             await communicator.disconnect()
     finally:
-        # Clean up seeded state so it doesn't bleed into other tests
-        _ydocs.pop(document.id, None)
+        # Clean up seeded state & any baseline flush task spawned on SYNC1
+        from apps.collaboration import consumers
+
+        tasks = list(consumers._background_tasks)
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        consumers._forget_doc(document.id)
 
 
 # ---------------------------------------------------------------------------
@@ -442,9 +451,6 @@ def _make_update(label: str) -> bytes:
     return bytes(d.get_update())
 
 
-import asyncio
-
-
 @pytest.mark.asyncio
 @pytest.mark.django_db(transaction=True)
 async def test_simultaneous_updates_are_all_merged(user, editor_user, document):
@@ -478,19 +484,19 @@ async def test_simultaneous_updates_are_all_merged(user, editor_user, document):
 
             await asyncio.gather(
                 *(
-                    a.send_to(bytes_data=bytes([0x02]) + _make_update(l))
-                    for l in a_labels
+                    a.send_to(bytes_data=bytes([0x02]) + _make_update(lbl))
+                    for lbl in a_labels
                 ),
                 *(
-                    b.send_to(bytes_data=bytes([0x02]) + _make_update(l))
-                    for l in b_labels
+                    b.send_to(bytes_data=bytes([0x02]) + _make_update(lbl))
+                    for lbl in b_labels
                 ),
             )
 
             expected = a_labels + b_labels
             ok = await _wait_for(
                 lambda: document.id in _ydocs
-                and all(l in _text_of(_ydocs[document.id]) for l in expected)
+                and all(lbl in _text_of(_ydocs[document.id]) for lbl in expected)
             )
             merged = _text_of(_ydocs[document.id]) if document.id in _ydocs else ""
             assert ok, f"lost updates; merged text was: {merged!r}"
@@ -498,7 +504,14 @@ async def test_simultaneous_updates_are_all_merged(user, editor_user, document):
             await a.disconnect()
             await b.disconnect()
     finally:
-        _ydocs.pop(document.id, None)
+        from apps.collaboration import consumers
+
+        tasks = list(consumers._background_tasks)
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        consumers._forget_doc(document.id)
 
 
 @pytest.mark.asyncio
@@ -566,7 +579,14 @@ async def test_sync_is_bidirectional(user, document):
             assert "server-" in _text_of(_ydocs[document.id])
             await c.disconnect()
     finally:
-        _ydocs.pop(document.id, None)
+        from apps.collaboration import consumers
+
+        tasks = list(consumers._background_tasks)
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        consumers._forget_doc(document.id)
 
 
 # ---------------------------------------------------------------------------
@@ -660,6 +680,121 @@ async def test_failed_flush_on_disconnect_keeps_state_and_dirty_marker(user, doc
                 is not None
             )
     finally:
-        for t in list(consumers._background_tasks):
+        tasks = list(consumers._background_tasks)
+        for t in tasks:
             t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        consumers._forget_doc(document.id)
+
+
+async def _receive_frame(comm, wanted, tries=20):
+    for _ in range(tries):
+        out = await comm.receive_output(timeout=2)
+        b = out.get("bytes")
+        if b and b[0] == wanted:
+            return b
+    raise AssertionError(f"no frame of type {wanted}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_persisted_ack_covers_the_update_that_was_sent(user, document):
+    """Server broadcasts binary MSG_PERSISTED containing a state vector covering the edit."""
+    from unittest.mock import patch
+
+    import pycrdt
+
+    from apps.collaboration import consumers
+
+    fake_redis = _fake_redis()
+    if fake_redis is None:
+        pytest.skip("fakeredis not installed")
+
+    client = pycrdt.Doc()
+    with client.transaction():
+        client.get("quill", type=pycrdt.Text).__iadd__("[ack-me]")
+
+    try:
+        with patch(
+            "apps.collaboration.consumers._get_redis", return_value=fake_redis
+        ), patch(
+            "core.rate_limiting.TokenBucket", return_value=_mock_rate_limiter()
+        ), patch(
+            "core.rate_limiting.get_redis_client"
+        ):
+            c = _make_communicator(user=user, doc_uuid=document.uuid)
+            assert (await c.connect())[0]
+            await c.send_to(bytes_data=bytes([0x02]) + bytes(client.get_update()))
+            assert await _wait_for(
+                lambda: document.id in consumers._ydocs
+                and "[ack-me]" in _text_of(consumers._ydocs[document.id])
+            )
+
+            assert await consumers.flush_doc(document.id, fake_redis)
+            frame = await _receive_frame(c, consumers.MSG_PERSISTED)
+
+            # Server's persisted state vector covers everything the client authored:
+            assert len(client.get_update(frame[1:])) <= 2  # nothing left to send
+            await c.disconnect()
+    finally:
+        tasks = list(consumers._background_tasks)
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        consumers._forget_doc(document.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_late_joiner_receives_persisted_sv_on_sync(user, editor_user, document):
+    """A client joining after a flush receives the known persisted SV on SYNC1."""
+    from unittest.mock import patch
+
+    import pycrdt
+
+    from apps.collaboration import consumers
+
+    fake_redis = _fake_redis()
+    if fake_redis is None:
+        pytest.skip("fakeredis not installed")
+
+    author = pycrdt.Doc()
+    with author.transaction():
+        author.get("quill", type=pycrdt.Text).__iadd__("[saved-prior]")
+
+    try:
+        with patch(
+            "apps.collaboration.consumers._get_redis", return_value=fake_redis
+        ), patch(
+            "core.rate_limiting.TokenBucket", return_value=_mock_rate_limiter()
+        ), patch(
+            "core.rate_limiting.get_redis_client"
+        ):
+            a = _make_communicator(user=user, doc_uuid=document.uuid)
+            b = _make_communicator(user=editor_user, doc_uuid=document.uuid)
+            assert (await a.connect())[0] and (await b.connect())[0]
+
+            await a.send_to(bytes_data=bytes([0x02]) + bytes(author.get_update()))
+            assert await _wait_for(
+                lambda: document.id in consumers._ydocs
+                and "[saved-prior]" in _text_of(consumers._ydocs[document.id])
+            )
+            assert await consumers.flush_doc(document.id, fake_redis)
+
+            # Second client initiates sync step 1 and should receive MSG_PERSISTED
+            late_doc = pycrdt.Doc()
+            await b.send_to(bytes_data=bytes([0x00]) + bytes(late_doc.get_state()))
+            frame = await _receive_frame(b, consumers.MSG_PERSISTED)
+            assert len(author.get_update(frame[1:])) <= 2
+
+            await a.disconnect()
+            await b.disconnect()
+    finally:
+        tasks = list(consumers._background_tasks)
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         consumers._forget_doc(document.id)

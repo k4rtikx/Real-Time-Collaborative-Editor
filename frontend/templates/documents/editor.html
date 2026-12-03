@@ -239,10 +239,11 @@
 // ================================================================== //
 // CollabEdit — real-time collaborative editor                        //
 // Protocol: custom binary Yjs over WebSocket                        //
-//   byte 0 = MSG_SYNC1  : state-vector exchange (both directions)   //
-//   byte 1 = MSG_SYNC2  : diff reply                                //
-//   byte 2 = MSG_UPDATE : delta from one editor -> all peers apply  //
-//   byte 3 = MSG_AWARENESS: cursor/selection metadata              //
+//   byte 0 = MSG_SYNC1     : state-vector exchange (both directions) //
+//   byte 1 = MSG_SYNC2     : diff reply                              //
+//   byte 2 = MSG_UPDATE    : delta from one editor -> all peers apply//
+//   byte 3 = MSG_AWARENESS : cursor/selection metadata               //
+//   byte 4 = MSG_PERSISTED : server persisted state vector (save ack)//
 // ================================================================== //
 const DOC_UUID     = "{{ document.uuid }}";
 const CURRENT_USER = "{{ request.user.username|escapejs }}";
@@ -254,9 +255,6 @@ const MSG_SYNC1     = 0;
 const MSG_SYNC2     = 1;
 const MSG_UPDATE    = 2;
 const MSG_AWARENESS = 3;
-
-// Sentinel: updates we apply from the server carry this origin so we do NOT echo them back
-const REMOTE = "remote";
 
 // ---- Quill -------------------------------------------------------- //
 const quill = new Quill("#quill-editor", {
@@ -281,98 +279,216 @@ const ydoc    = new Y.Doc();
 const ytext   = ydoc.getText("quill");
 const binding = new QuillBinding(ytext, quill);
 
-// ---- WebSocket ---------------------------------------------------- //
-let ws             = null;
-let reconnectTimer = null;
-let reconnectDelay = 1000;
+// ================= Local persistence (IndexedDB) =================
+const ORIGIN_REMOTE = "remote";
+const ORIGIN_IDB    = "idb";
+const MSG_PERSISTED = 4;
 
-// ---- Send helper -------------------------------------------------- //
-function wsSend(typeId, payload) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  const out = new Uint8Array(1 + (payload ? payload.length : 0));
-  out[0] = typeId;
-  if (payload) out.set(payload, 1);
-  ws.send(out.buffer);
+class IdbPersistence {
+  constructor(name, doc) {
+    this.doc = doc; this.name = name; this.db = null; this.count = 0;
+    this.whenSynced = this._open().then(() => this._load())
+      .catch(e => console.warn("IndexedDB unavailable \u2014 offline recovery disabled", e));
+    doc.on("update", (update, origin) => {
+      if (origin !== ORIGIN_IDB && this.db) this._append(update);
+    });
+  }
+  _open() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open(this.name, 1);
+      req.onupgradeneeded = () => req.result.createObjectStore("updates", { autoIncrement: true });
+      req.onsuccess = () => { this.db = req.result; resolve(); };
+      req.onerror = () => reject(req.error);
+    });
+  }
+  _load() {
+    return new Promise((resolve, reject) => {
+      const req = this.db.transaction("updates").objectStore("updates").getAll();
+      req.onsuccess = () => {
+        req.result.forEach(u => Y.applyUpdate(this.doc, u, ORIGIN_IDB));
+        this.count = req.result.length;
+        resolve();
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+  _append(update) {
+    try {
+      this.db.transaction("updates", "readwrite").objectStore("updates").add(update);
+      if (++this.count > 200) this._compact();
+    } catch (e) { console.warn("IDB append failed", e); }
+  }
+  _compact() {                       // collapse the log into one full-state entry
+    const store = this.db.transaction("updates", "readwrite").objectStore("updates");
+    store.clear();
+    store.add(Y.encodeStateAsUpdate(this.doc));
+    this.count = 1;
+  }
+}
+// Keyed by doc AND user so a shared browser doesn't leak content between accounts.
+const idb = CAN_EDIT ? new IdbPersistence(`collabedit:${DOC_UUID}:${CURRENT_USER}`, ydoc) : null;
+const idbOk = () => !!(idb && idb.db);
+
+// ================= Sync / save state =================
+const sync = {
+  handshakeDone: false, persistedSV: null, persistFailed: false,
+  fatal: null, lastLocalEdit: 0, unsavedSince: 0, lastAckAt: Date.now(),
+};
+let saveTarget = null;     // state vector at our last local edit
+
+const currentSV = () => Y.decodeStateVector(Y.encodeStateVector(ydoc));
+function svCovered(target, persisted) {
+  for (const [client, clock] of target) {
+    if ((persisted.get(client) || 0) < clock) return false;
+  }
+  return true;
+}
+function hasUnsaved() {
+  if (saveTarget === null) return false;
+  if (sync.persistedSV && svCovered(saveTarget, sync.persistedSV)) { saveTarget = null; return false; }
+  return true;
 }
 
-// ---- Local-change listener (registered ONCE, never duplicated) ---- //
-// origin === REMOTE -> update came from server; skip to avoid echo loop
-// origin === undefined -> local keystroke; send to server
+let renderTimer = null;
+function scheduleRender(ms = 100) {
+  if (renderTimer) return;
+  renderTimer = setTimeout(() => { renderTimer = null; renderStatus(); }, ms);
+}
+
+function renderStatus() {
+  if (!CAN_EDIT)  { setStatus("", "Read-only"); return; }
+  if (sync.fatal) { setStatus("error", sync.fatal); return; }
+
+  const unsaved = hasUnsaved();
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    if (ws && ws.readyState === WebSocket.CONNECTING) { setStatus("saving", "Connecting\u2026"); return; }
+    setStatus("error", !unsaved ? "Offline"
+      : idbOk() ? "Offline \u2014 changes kept on this device"
+                : "Offline \u2014 unsaved changes (keep this tab open)");
+    return;
+  }
+  if (sync.persistFailed)  { setStatus("error", "Save failed \u2014 retrying\u2026"); return; }
+  if (!sync.handshakeDone) { setStatus("saving", "Syncing\u2026"); return; }   // open != synced
+  if (unsaved) {
+    const recent = Date.now() - sync.lastLocalEdit < 800;
+    setStatus("saving", recent ? "Editing\u2026" : "Syncing\u2026");
+    if (recent) scheduleRender(850);
+    return;
+  }
+  if (sync.persistedSV === null) { setStatus("saving", "Syncing\u2026"); return; }
+  setStatus("saved", "Saved");          // only reachable via a covering persistence ack
+}
+
+// ================= WebSocket provider =================
+let ws = null, reconnectTimer = null, reconnectAttempt = 0;
+const MAX_RECONNECT_DELAY = 30_000;
+
+function sendMsg(type, payload) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  const msg = new Uint8Array(1 + payload.length);
+  msg[0] = type; msg.set(payload, 1);
+  ws.send(msg);
+  return true;
+}
+
+// Registered ONCE. Offline edits stay in the Y.Doc; the handshake replays them.
 ydoc.on("update", (update, origin) => {
-  if (origin === REMOTE) return;
-  if (!CAN_EDIT) return;
-  wsSend(MSG_UPDATE, update);
-  setStatus("saving", "Saving...");
-  // "Saved" is set by the server's persisted ack, not a local timer
+  if (origin === ORIGIN_REMOTE || !CAN_EDIT) return;
+  if (saveTarget === null) sync.unsavedSince = Date.now();
+  saveTarget = currentSV();
+  if (origin !== ORIGIN_IDB) sync.lastLocalEdit = Date.now();
+  sendMsg(MSG_UPDATE, update);          // no-op when offline — by design
+  scheduleRender();
 });
 
-// ---- Text-frame handler (presence + persisted ack) ---------------- //
+// ---- Text-frame handler (presence + persist_failed) --------------- //
 function handleTextMessage(evt) {
   try {
     const data = JSON.parse(evt.data);
     if (data.type === "presence") renderPresence(data.users);
-    else if (data.type === "persisted") {
-      if (data.status === "failed")  setStatus("error",  "Save delayed \u2014 retrying\u2026");
-      else if (data.dirty)           setStatus("saving", "Saving\u2026");
-      else                           setStatus("saved",  "Saved");
-    }
+    else if (data.type === "persist_failed") { sync.persistFailed = true; scheduleRender(); }
   } catch (_) {}
 }
 
-// ---- connect() ---------------------------------------------------- //
 function connect() {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  sync.handshakeDone = false;
   ws = new WebSocket(WS_URL);
   ws.binaryType = "arraybuffer";
+  renderStatus();
 
-  ws.onopen = () => {
-    reconnectDelay = 1000;
-    setStatus("saved", "Connected");
-    // Sync Step 1: tell server our state vector so it only sends what we are missing
-    wsSend(MSG_SYNC1, Y.encodeStateVector(ydoc));
-  };
+  ws.addEventListener("open", () => {
+    reconnectAttempt = 0;
+    sendMsg(MSG_SYNC1, Y.encodeStateVector(ydoc));
+    renderStatus();                     // NOT "Connected": handshake hasn't finished
+  });
 
   ws.addEventListener("message", (evt) => {
     if (typeof evt.data === "string") { handleTextMessage(evt); return; }
     const data = new Uint8Array(evt.data);
     if (!data.length) return;
-    const type = data[0], payload = data.subarray(1);
-
+    const type = data[0], payload = data.slice(1);
     switch (type) {
-      case MSG_SYNC1:
-        // Server asking: "what do I lack?" — send only what server is missing
+      case MSG_SYNC1:                   // server's state vector = last step of the handshake
         if (CAN_EDIT) {
-          const diff = Y.encodeStateAsUpdate(ydoc, payload);
-          if (diff.length > 2) wsSend(MSG_SYNC2, diff);
+          const diff = Y.encodeStateAsUpdate(ydoc, payload);   // everything the server lacks
+          if (diff.length > 2) sendMsg(MSG_SYNC2, diff);
         }
+        sync.handshakeDone = true;
         break;
       case MSG_SYNC2:
       case MSG_UPDATE:
-        if (payload.length > 0) {
+        if (payload.length) {
           try {
-            Y.applyUpdate(ydoc, payload, REMOTE);
+            Y.applyUpdate(ydoc, payload, ORIGIN_REMOTE);
           } catch (e) {
             console.warn("[CollabEdit] applyUpdate failed:", e);
           }
         }
         break;
+      case MSG_PERSISTED:
+        if (payload.length) {
+          sync.persistedSV = Y.decodeStateVector(payload);
+          sync.persistFailed = false;
+          sync.lastAckAt = Date.now();
+        }
+        break;
     }
+    scheduleRender();
   });
 
-  ws.onclose = (evt) => {
-    const fatal = { 4001: "Not authenticated", 4003: "Access denied", 4004: "Document not found" };
-    if (fatal[evt.code]) { setStatus("error", fatal[evt.code]); return; }
-    setStatus("error", "Reconnecting...");
-    if (!reconnectTimer) {
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        reconnectDelay = Math.min(reconnectDelay * 2, 30000);
-        connect();
-      }, reconnectDelay);
-    }
-  };
-
-  ws.onerror = () => setStatus("error", "Connection error");
+  ws.addEventListener("close", (evt) => {
+    sync.handshakeDone = false;
+    const fatal = { 4001: "Not authenticated \u2014 please log in",
+                    4003: "Access denied", 4004: "Document not found" }[evt.code];
+    if (fatal) { sync.fatal = fatal; renderStatus(); return; }
+    renderStatus();
+    scheduleReconnect();
+  });
+  // "error" is always followed by "close"; don't overwrite the status here.
 }
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  const delay = Math.min(1000 * 2 ** reconnectAttempt++, MAX_RECONNECT_DELAY)
+              + Math.random() * 500;                        // jitter
+  reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, delay);
+}
+
+window.addEventListener("online", () => {        // reconnect immediately when the network returns
+  clearTimeout(reconnectTimer); reconnectTimer = null; reconnectAttempt = 0; connect();
+});
+window.addEventListener("offline", () => { if (ws) ws.close(); });
+
+// Half-open socket watchdog: unsaved for 60s with no ack => force a reconnect + resync
+setInterval(() => {
+  if (ws && ws.readyState === WebSocket.OPEN && hasUnsaved() && !sync.persistFailed &&
+      Date.now() - Math.max(sync.unsavedSince, sync.lastAckAt) > 60_000) ws.close();
+}, 5000);
+
+window.addEventListener("beforeunload", (e) => {
+  if (CAN_EDIT && !idbOk() && hasUnsaved()) { e.preventDefault(); e.returnValue = ""; }
+});
 
 // ---- Presence panel ---------------------------------------------- //
 function renderPresence(users) {
@@ -409,23 +525,24 @@ if (titleInput && !titleInput.readOnly) {
         },
         body: JSON.stringify({ title: titleInput.value }),
       })
-      .then(r => r.ok ? setStatus("saved", "Saved") : setStatus("error", "Save failed"))
-      .catch(() => setStatus("error", "Save failed"));
+      .then(r => {
+        titleInput.style.borderBottomColor = r.ok ? "" : "var(--danger)";
+        titleInput.title = r.ok ? "" : "Title not saved";
+      })
+      .catch(() => {
+        titleInput.style.borderBottomColor = "var(--danger)";
+        titleInput.title = "Title not saved";
+      });
     }, 800);
   });
 }
 
 // ---- Helpers ------------------------------------------------------ //
-let statusClear = null;
 function setStatus(state, text) {
-  clearTimeout(statusClear);
   const el = document.getElementById("save-status");
   if (!el) return;
   el.className = "save-status " + state;
   el.textContent = text;
-  if (state === "saved") {
-    statusClear = setTimeout(() => { el.textContent = ""; el.className = "save-status"; }, 3000);
-  }
 }
 
 function getCookie(name) {
@@ -434,6 +551,9 @@ function getCookie(name) {
 }
 
 // ---- Boot --------------------------------------------------------- //
-connect();
+(async () => {
+  if (idb) await idb.whenSynced;
+  connect();
+})();
 </script>
 {% endblock %}
