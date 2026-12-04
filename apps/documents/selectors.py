@@ -11,6 +11,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from django.db.models import Q, QuerySet
+from django.utils import timezone
 
 from .models import Document, DocumentRevision
 
@@ -59,10 +60,18 @@ def list_user_documents(user) -> QuerySet:
     Includes owned documents and documents shared with the user.
     Ordered by most recently updated.
     """
+    now = timezone.now()
     return (
         Document.objects.select_related("group", "owner")
         .filter(
-            Q(owner=user) | Q(permissions__user=user),
+            Q(owner=user)
+            | (
+                Q(permissions__user=user)
+                & (
+                    Q(permissions__expires_at__isnull=True)
+                    | Q(permissions__expires_at__gt=now)
+                )
+            ),
             is_deleted=False,
         )
         .distinct()

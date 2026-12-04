@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}{% if invite %}Join {{ invite.document.title }} — CollabEdit{% else %}Invalid invitation — CollabEdit{% endif %}{% endblock %}
+
+{% block extra_head %}
+<style>
+  .invite-wrap {
+    max-width: 460px;
+    margin: 4rem auto;
+    padding: 0 1.25rem;
+  }
+  .invite-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 2rem;
+    box-shadow: var(--shadow);
+  }
+  .invite-card h1 { font-size: 1.35rem; margin-bottom: .5rem; }
+  .invite-meta { color: var(--text-muted); font-size: .88rem; margin-bottom: 1.5rem; line-height: 1.5; }
+  .role-pill {
+    display: inline-block;
+    padding: .15rem .5rem;
+    border-radius: 4px;
+    font-size: .75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    background: rgba(124,106,247,.2);
+    color: var(--accent-hover);
+  }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="invite-wrap">
+  <div class="invite-card">
+    {% if invite %}
+      <h1>You&rsquo;re invited to collaborate</h1>
+      <p class="invite-meta">
+        Document: <strong>{{ invite.document.title }}</strong><br />
+        Access level: <span class="role-pill">{{ invite.role }}</span><br />
+        Expires: {{ invite.expires_at|date:"Y-m-d H:i" }} UTC
+      </p>
+
+      <form method="post">
+        {% csrf_token %}
+        {% if not user.is_authenticated %}
+        <div class="form-group">
+          <label for="display_name">Your display name (optional)</label>
+          <input
+            id="display_name"
+            name="display_name"
+            class="form-control"
+            maxlength="30"
+            placeholder="e.g. Sam"
+            autofocus
+          />
+        </div>
+        {% endif %}
+        <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;">
+          {% if user.is_authenticated %}Join document{% else %}Join as guest{% endif %}
+        </button>
+      </form>
+    {% else %}
+      <h1>Invitation unavailable</h1>
+      <p class="invite-meta" style="margin-bottom:1.25rem;">
+        This invitation link is invalid or has expired.
+      </p>
+      <a href="/" class="btn btn-secondary">Return home</a>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

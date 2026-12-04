@@ -18,6 +18,12 @@ urlpatterns = [
         views.permission_delete,
         name="revoke",
     ),
+    path("<str:doc_uuid>/invites/create/", views.invite_create, name="invite_create"),
+    path(
+        "<str:doc_uuid>/invites/<int:invite_id>/revoke/",
+        views.invite_revoke,
+        name="invite_revoke",
+    ),
     path("<str:doc_uuid>/revisions/", views.revision_list, name="revisions"),
     path(
         "<str:doc_uuid>/revisions/create/",

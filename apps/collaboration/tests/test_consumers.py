@@ -68,6 +68,13 @@ def editor_user(db, user, document):
 # ---------------------------------------------------------------------------
 
 
+class _TimeoutWebsocketCommunicator(WebsocketCommunicator):
+    """Default to a 5 s connect timeout so remote DB latency doesn't flake tests."""
+
+    async def connect(self, timeout=5):
+        return await super().connect(timeout=timeout)
+
+
 def _make_communicator(user=None, doc_uuid="test-uuid-1234"):
     """
     Build a WebsocketCommunicator with optional authenticated user scope.
@@ -85,7 +92,7 @@ def _make_communicator(user=None, doc_uuid="test-uuid-1234"):
     # Build a URLRouter-only ASGI app. No origin validator, no session auth —
     # we inject the user directly into scope below.
     app = URLRouter(websocket_urlpatterns)
-    communicator = WebsocketCommunicator(
+    communicator = _TimeoutWebsocketCommunicator(
         app,
         f"/ws/documents/{doc_uuid}/",
     )
@@ -744,6 +751,192 @@ async def test_persisted_ack_covers_the_update_that_was_sent(user, document):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         consumers._forget_doc(document.id)
+
+
+# ---------------------------------------------------------------------------
+# Revocation, session re-check & viewer write enforcement tests
+# ---------------------------------------------------------------------------
+
+
+async def _wait_for_close(comm, tries=20):
+    for _ in range(tries):
+        out = await comm.receive_output(timeout=3)
+        if out["type"] == "websocket.close":
+            return out["code"]
+    raise AssertionError("socket was not closed")
+
+
+def _ws_patches(fake_redis):
+    from unittest.mock import patch
+
+    return (
+        patch("apps.collaboration.consumers._get_redis", return_value=fake_redis),
+        patch("core.rate_limiting.TokenBucket", return_value=_mock_rate_limiter()),
+        patch("core.rate_limiting.get_redis_client"),
+    )
+
+
+async def _cleanup_consumer_tasks(doc_id: int) -> None:
+    from apps.collaboration import consumers
+
+    flush_task = consumers._flush_tasks.pop(doc_id, None)
+    if flush_task and not flush_task.done():
+        flush_task.cancel()
+        await asyncio.gather(flush_task, return_exceptions=True)
+    tasks = list(consumers._background_tasks)
+    for t in tasks:
+        t.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    consumers._forget_doc(doc_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_revoking_access_closes_the_open_socket(user, editor_user, document):
+    from asgiref.sync import sync_to_async
+
+    from apps.documents.services import revoke_permission, share_document
+
+    fake_redis = _fake_redis()
+    if fake_redis is None:
+        pytest.skip("fakeredis not installed")
+    await sync_to_async(share_document)(user, document, editor_user, "viewer")
+    p1, p2, p3 = _ws_patches(fake_redis)
+    try:
+        with p1, p2, p3:
+            c = _make_communicator(user=editor_user, doc_uuid=document.uuid)
+            assert (await c.connect())[0]
+            await sync_to_async(revoke_permission)(user, document, editor_user)
+            assert await _wait_for_close(c) == 4003
+            await c.disconnect()
+    finally:
+        await _cleanup_consumer_tasks(document.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_idle_viewer_is_dropped_by_periodic_recheck_even_without_a_push(
+    user, editor_user, document
+):
+    """Simulates a lost push: permission deleted straight in the DB, no event sent."""
+    from unittest.mock import patch
+
+    from asgiref.sync import sync_to_async
+
+    from apps.documents.models import DocumentPermission
+    from apps.documents.services import share_document
+
+    fake_redis = _fake_redis()
+    if fake_redis is None:
+        pytest.skip("fakeredis not installed")
+    await sync_to_async(share_document)(user, document, editor_user, "viewer")
+    p1, p2, p3 = _ws_patches(fake_redis)
+    try:
+        with (
+            p1,
+            p2,
+            p3,
+            patch("apps.collaboration.consumers.HEARTBEAT_INTERVAL", 0.2),
+            patch("apps.collaboration.consumers.PERMISSION_RECHECK", 0.1),
+        ):
+            c = _make_communicator(user=editor_user, doc_uuid=document.uuid)
+            assert (await c.connect())[0]
+            await sync_to_async(
+                DocumentPermission.objects.filter(
+                    document=document, user=editor_user
+                ).delete
+            )()
+            assert await _wait_for_close(c) == 4003
+            await c.disconnect()
+    finally:
+        await _cleanup_consumer_tasks(document.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_viewer_sync_step2_is_rejected(user, editor_user, document):
+    from asgiref.sync import sync_to_async
+
+    from apps.documents.services import share_document
+
+    fake_redis = _fake_redis()
+    if fake_redis is None:
+        pytest.skip("fakeredis not installed")
+    await sync_to_async(share_document)(user, document, editor_user, "viewer")
+    p1, p2, p3 = _ws_patches(fake_redis)
+    try:
+        with p1, p2, p3:
+            c = _make_communicator(user=editor_user, doc_uuid=document.uuid)
+            assert (await c.connect())[0]
+            await c.send_to(bytes_data=bytes([0x01]) + _make_update("[sneaky]"))
+            assert await _wait_for_close(c) == 4003
+            await c.disconnect()
+    finally:
+        await _cleanup_consumer_tasks(document.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_soft_deleting_document_closes_open_socket(user, editor_user, document):
+    from asgiref.sync import sync_to_async
+
+    from apps.documents.services import share_document, soft_delete_document
+
+    fake_redis = _fake_redis()
+    if fake_redis is None:
+        pytest.skip("fakeredis not installed")
+    await sync_to_async(share_document)(user, document, editor_user, "viewer")
+    p1, p2, p3 = _ws_patches(fake_redis)
+    try:
+        with p1, p2, p3:
+            c = _make_communicator(user=editor_user, doc_uuid=document.uuid)
+            assert (await c.connect())[0]
+            await sync_to_async(soft_delete_document)(user, document)
+            assert await _wait_for_close(c) == 4004
+            await c.disconnect()
+    finally:
+        await _cleanup_consumer_tasks(document.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_demoting_editor_to_viewer_updates_role_and_blocks_writes(
+    user, editor_user, document
+):
+    import json
+
+    from asgiref.sync import sync_to_async
+
+    from apps.documents.services import share_document
+
+    fake_redis = _fake_redis()
+    if fake_redis is None:
+        pytest.skip("fakeredis not installed")
+    p1, p2, p3 = _ws_patches(fake_redis)
+    try:
+        with p1, p2, p3:
+            c = _make_communicator(user=editor_user, doc_uuid=document.uuid)
+            assert (await c.connect())[0]
+            await sync_to_async(share_document)(user, document, editor_user, "viewer")
+
+            saw_role_changed = False
+            for _ in range(15):
+                out = await c.receive_output(timeout=3)
+                txt = out.get("text")
+                if txt and json.loads(txt) == {
+                    "type": "role_changed",
+                    "role": "viewer",
+                }:
+                    saw_role_changed = True
+                    break
+            assert saw_role_changed
+
+            await c.send_to(bytes_data=bytes([0x02]) + _make_update("[blocked]"))
+            assert await _wait_for_close(c) == 4003
+            await c.disconnect()
+    finally:
+        await _cleanup_consumer_tasks(document.id)
 
 
 @pytest.mark.asyncio

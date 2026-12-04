@@ -56,6 +56,7 @@ from channels.layers import get_channel_layer
 
 from apps.collaboration import persistence as persistence_module
 from apps.collaboration.presence import PresenceManager
+from apps.documents.realtime import user_group
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +75,8 @@ AUTO_SNAPSHOT_EVERY = 100  # Yjs updates between auto-snapshots
 WS_RATE_CAPACITY = 60.0  # token-bucket capacity per connection
 WS_RATE_REFILL = 20.0  # tokens/second refill rate
 HEARTBEAT_INTERVAL = 20  # seconds between presence heartbeats
-PERMISSION_RECHECK = 60  # seconds between permission re-validation
+PERMISSION_RECHECK = 15  # s: reads / awareness / idle heartbeat
+PERMISSION_RECHECK_WRITE = 5  # s: before accepting document updates
 RECOVERY_INTERVAL = 15  # seconds between dirty-set sweeps
 RETRY_DELAYS = (2, 5, 15, 30, 60)  # in-process retry schedule
 
@@ -411,9 +413,13 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         self._redis = _get_redis()
         self._presence = PresenceManager(self._redis)
         self._last_perm_check = time.monotonic()
+        self._closing = False
 
-        # 6. Join channel group
+        # 6. Join channel groups (state above is complete so events never see half-built consumer)
         await self.channel_layer.group_add(self.room_name, self.channel_name)
+        await self.channel_layer.group_add(
+            user_group(self.doc_id, self.user.id), self.channel_name
+        )
 
         # 6b. Register room for ack broadcasts
         _doc_rooms[self.doc_id] = self.room_name
@@ -498,12 +504,15 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         msg_type = data[0]
         payload = data[1:]
 
+        needs_write = msg_type in (MSG_UPDATE, MSG_SYNC_STEP2)
+        if not await self._authorize(write=needs_write):
+            return
+
         if msg_type == MSG_SYNC_STEP1:
             await self._handle_sync_step1(payload)
         elif msg_type == MSG_SYNC_STEP2:
             # Client answering our SYNC1 with what we were missing.
-            if self.role != "viewer":
-                await self._handle_update(payload)
+            await self._handle_update(payload)
         elif msg_type == MSG_UPDATE:
             await self._handle_update(payload)
         elif msg_type == MSG_AWARENESS:
@@ -556,27 +565,9 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         Apply a Yjs update from an Editor, merge into server CRDT state,
         broadcast to peers, mark dirty in Redis, schedule throttled DB flush.
         """
-        if self.role == "viewer":
-            logger.warning(
-                "WS: viewer attempted update — closing",
-                extra={"conn_id": self.conn_id, "user_id": self.user.id},
-            )
+        if self.role not in ("owner", "editor"):
             await self.close(code=4003)
             return
-
-        # Periodically re-validate permissions (revocation detection)
-        now = time.monotonic()
-        if now - self._last_perm_check > PERMISSION_RECHECK:
-            self._last_perm_check = now
-            new_role = await sync_to_async(self._get_role)(self.user, self.document)
-            if new_role is None:
-                logger.info(
-                    "WS: permission revoked — closing",
-                    extra={"conn_id": self.conn_id, "user_id": self.user.id},
-                )
-                await self.close(code=4003)
-                return
-            self.role = new_role
 
         # ── REAL CRDT MERGE (pycrdt) + dirty tracking ─────────────────────
         async with _get_doc_lock(self.doc_id):
@@ -642,7 +633,7 @@ class DocumentConsumer(AsyncWebsocketConsumer):
     # ------------------------------------------------------------------
     async def ydoc_update(self, event):
         """Relay a Yjs update to this connection (from another peer)."""
-        if event["sender"] == self.conn_id:
+        if self._closing or event["sender"] == self.conn_id:
             return
         update_bytes = bytes(event["update"])
         msg = bytes([MSG_UPDATE]) + update_bytes
@@ -650,7 +641,7 @@ class DocumentConsumer(AsyncWebsocketConsumer):
 
     async def awareness_update(self, event):
         """Relay awareness to this connection."""
-        if event["sender"] == self.conn_id:
+        if self._closing or event["sender"] == self.conn_id:
             return
         payload_bytes = bytes(event["payload"])
         msg = bytes([MSG_AWARENESS]) + payload_bytes
@@ -658,6 +649,8 @@ class DocumentConsumer(AsyncWebsocketConsumer):
 
     async def presence_update(self, event):
         """Push updated presence list as a JSON text frame."""
+        if self._closing:
+            return
         await self.send(
             text_data=json.dumps(
                 {
@@ -669,14 +662,21 @@ class DocumentConsumer(AsyncWebsocketConsumer):
 
     async def doc_persisted(self, event):
         """Notify client that the DB write committed (binary SV) or failed."""
+        if self._closing:
+            return
         if event["status"] == "saved":
             await self.send(bytes_data=bytes([MSG_PERSISTED]) + bytes(event["sv"]))
         else:
             await self.send(text_data=json.dumps({"type": "persist_failed"}))
 
-    async def permission_revoked(self, event):
-        """Server-initiated permission revocation for this connection."""
-        await self.close(code=4003)
+    async def access_changed(self, event):
+        """Force a fresh DB authorization check when permissions or role change."""
+        self._last_perm_check = 0  # never trust the event itself
+        await self._authorize(write=False)
+
+    async def doc_closed(self, event):
+        """Server-initiated disconnect when the document is deleted."""
+        await self._kick("document_closed", code=4004)
 
     # ------------------------------------------------------------------
     # Disconnect
@@ -713,6 +713,9 @@ class DocumentConsumer(AsyncWebsocketConsumer):
                 _spawn(flush_with_retry(self.doc_id, self._redis))
 
         await self._broadcast_presence()
+        await self.channel_layer.group_discard(
+            user_group(self.doc_id, self.user.id), self.channel_name
+        )
         await self.channel_layer.group_discard(self.room_name, self.channel_name)
 
         logger.info(
@@ -757,12 +760,13 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         )
 
     async def _heartbeat_loop(self):
-        """Refresh presence TTL and clean stale entries periodically."""
+        """Refresh presence TTL, clean stale entries, and recheck access periodically."""
         try:
             while True:
                 await asyncio.sleep(HEARTBEAT_INTERVAL)
                 await self._presence.refresh_connection(self.doc_id, self.conn_id)
                 await self._presence.cleanup_stale(self.doc_id)
+                await self._authorize(write=False)
         except asyncio.CancelledError:
             pass
 
@@ -816,3 +820,66 @@ class DocumentConsumer(AsyncWebsocketConsumer):
         from apps.documents.permissions import get_user_role
 
         return get_user_role(user, document)
+
+    def _check_access(self):
+        """Fresh, authoritative role (or None). Runs in a thread."""
+        from importlib import import_module
+
+        from django.conf import settings
+        from django.contrib.auth import HASH_SESSION_KEY, SESSION_KEY, get_user_model
+
+        from apps.documents.permissions import get_user_role
+        from apps.documents.selectors import get_document_by_uuid
+
+        user = get_user_model().objects.filter(pk=self.user.pk, is_active=True).first()
+        if user is None:
+            return None
+        session_key = getattr(self.scope.get("session"), "session_key", None)
+        if session_key:  # logged out / expired / password changed => drop the socket
+            store = import_module(settings.SESSION_ENGINE).SessionStore(session_key)
+            if store.get(SESSION_KEY) != str(user.pk):
+                return None
+            if store.get(HASH_SESSION_KEY) != user.get_session_auth_hash():
+                return None
+        document = get_document_by_uuid(self.doc_uuid)  # also drops soft-deleted docs
+        return get_user_role(user, document) if document else None
+
+    async def _authorize(self, *, write: bool = False) -> bool:
+        max_age = PERMISSION_RECHECK_WRITE if write else PERMISSION_RECHECK
+        if time.monotonic() - self._last_perm_check >= max_age:
+            try:
+                role = await sync_to_async(self._check_access)()
+            except Exception:  # transient DB error: keep current role, retry soon
+                logger.exception(
+                    "WS: access re-check failed", extra={"conn_id": self.conn_id}
+                )
+            else:
+                self._last_perm_check = time.monotonic()
+                if role is None:
+                    await self._kick("revoked")
+                    return False
+                if role != self.role:
+                    self.role = role
+                    await self.send(
+                        text_data=json.dumps({"type": "role_changed", "role": role})
+                    )
+        if write and self.role not in ("owner", "editor"):
+            logger.warning(
+                "WS: non-writer attempted a write — closing",
+                extra={"conn_id": self.conn_id, "user_id": self.user.id},
+            )
+            await self.close(code=4003)
+            return False
+        return not self._closing
+
+    async def _kick(self, reason: str, code: int = 4003):
+        if self._closing:
+            return
+        self._closing = True  # relays stop immediately
+        try:
+            await self.send(
+                text_data=json.dumps({"type": "access_revoked", "reason": reason})
+            )
+        except Exception:
+            pass
+        await self.close(code=code)

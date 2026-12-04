@@ -61,12 +61,12 @@ class TokenBucketRateLimitMiddleware:
         self._enabled = getattr(settings, "RATE_LIMIT_ENABLED", True)
 
     def _get_limiter(self, path: str):
-        """Return the rate limiter config for the given path, or None."""
+        """Return (matched_prefix, config) for the given path, or (None, None)."""
         rate_limits = getattr(settings, "RATE_LIMITS", {})
         for prefix, config in rate_limits.items():
             if path.startswith(prefix):
-                return config
-        return None
+                return prefix, config
+        return None, None
 
     def __call__(self, request):
         if not self._enabled:
@@ -77,7 +77,7 @@ class TokenBucketRateLimitMiddleware:
         if any(request.path.startswith(p) for p in skip_prefixes):
             return self.get_response(request)
 
-        config = self._get_limiter(request.path)
+        prefix, config = self._get_limiter(request.path)
         if config is None:
             return self.get_response(request)
 
@@ -95,7 +95,7 @@ class TokenBucketRateLimitMiddleware:
                 get_redis_client(),
                 capacity=config["capacity"],
                 refill_rate=config["refill_rate"],
-                key_prefix=f"http:{request.path.replace('/', '_')}",
+                key_prefix=f"http:{prefix.replace('/', '_')}",
             )
             allowed, retry_after = limiter.is_allowed(identifier)
             if not allowed:
@@ -111,10 +111,17 @@ class TokenBucketRateLimitMiddleware:
         except Exception as e:
             logger.warning(
                 "Rate limit check failed — allowing request (fail-open)",
-                extra={"path": request.path, "error": str(e)},
+                extra={"path": _redact_path(request.path), "error": str(e)},
             )
 
         return self.get_response(request)
+
+
+def _redact_path(path: str) -> str:
+    """Redact raw invite tokens from paths before writing to logs."""
+    if path.startswith("/invite/"):
+        return "/invite/<redacted>/"
+    return path
 
 
 def _get_client_ip(request) -> str:

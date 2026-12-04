@@ -8,8 +8,11 @@ Migration history:
   0004_permissions_revisions — DocumentPermission, DocumentRevision
 """
 
+import hashlib
+
 from django.conf import settings
 from django.db import models
+from django.utils import timezone
 
 
 class Group(models.Model):
@@ -111,6 +114,14 @@ class DocumentPermission(models.Model):
         null=True,
         related_name="granted_permissions",
     )
+    expires_at = models.DateTimeField(null=True, blank=True)
+    invite = models.ForeignKey(
+        "DocumentInvite",
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        related_name="permissions",
+    )
 
     class Meta:
         db_table = "documents_documentpermission"
@@ -121,6 +132,50 @@ class DocumentPermission(models.Model):
 
     def __str__(self) -> str:
         return f"{self.user} — {self.role} on {self.document}"
+
+
+class DocumentInvite(models.Model):
+    """Shareable invitation link (raw token hashed with SHA-256; never stored)."""
+
+    document = models.ForeignKey(
+        Document, on_delete=models.CASCADE, related_name="invites"
+    )
+    token_hash = models.CharField(
+        max_length=64, unique=True
+    )  # sha256 hex; raw token never stored
+    role = models.CharField(
+        max_length=10, choices=DocumentPermission.ROLE_CHOICES, default="viewer"
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        on_delete=models.SET_NULL,
+        related_name="created_invites",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    max_uses = models.PositiveIntegerField(null=True, blank=True)
+    use_count = models.PositiveIntegerField(default=0)
+    label = models.CharField(max_length=100, blank=True)
+
+    class Meta:
+        db_table = "documents_documentinvite"
+
+    def __str__(self) -> str:
+        return f"Invite ({self.role}) for {self.document}"
+
+    @staticmethod
+    def hash_token(raw: str) -> str:
+        return hashlib.sha256(raw.encode()).hexdigest()
+
+    def is_usable(self) -> bool:
+        return (
+            self.revoked_at is None
+            and self.expires_at > timezone.now()
+            and not self.document.is_deleted
+            and (self.max_uses is None or self.use_count < self.max_uses)
+        )
 
 
 class DocumentRevision(models.Model):

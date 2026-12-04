@@ -170,6 +170,7 @@ RATE_LIMIT_ENABLED = True
 RATE_LIMITS = {
     "/accounts/login/": {"capacity": 10, "refill_rate": 10 / 60},
     "/accounts/register/": {"capacity": 5, "refill_rate": 5 / 60},
-    "/documents/": {"capacity": 60, "refill_rate": 1.0, "per_user": True},
     "/documents/create/": {"capacity": 10, "refill_rate": 10 / 60, "per_user": True},
+    "/documents/": {"capacity": 60, "refill_rate": 1.0, "per_user": True},
+    "/invite/": {"capacity": 15, "refill_rate": 15 / 60},
 }

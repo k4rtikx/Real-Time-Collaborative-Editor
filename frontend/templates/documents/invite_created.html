@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}Invitation created — {{ document.title }} — CollabEdit{% endblock %}
+
+{% block extra_head %}
+<style>
+  .invite-wrap {
+    max-width: 560px;
+    margin: 3.5rem auto;
+    padding: 0 1.25rem;
+  }
+  .invite-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 2rem;
+    box-shadow: var(--shadow);
+  }
+  .invite-card h1 { font-size: 1.35rem; margin-bottom: .5rem; }
+  .invite-meta { color: var(--text-muted); font-size: .88rem; margin-bottom: 1.25rem; line-height: 1.5; }
+  .copy-row { display: flex; gap: .5rem; margin-bottom: 1rem; }
+  .copy-row input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .84rem; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="invite-wrap">
+  <div class="invite-card">
+    <h1>Invitation link created</h1>
+    <p class="invite-meta">
+      Document: <strong>{{ document.title }}</strong> &middot;
+      Role: <strong>{{ invite.role|title }}</strong> &middot;
+      Expires: {{ invite.expires_at|date:"Y-m-d H:i" }} UTC
+      {% if invite.max_uses %}&middot; Max uses: {{ invite.max_uses }}{% endif %}
+    </p>
+
+    <div class="alert alert-warning">
+      Copy this link now &mdash; for security, this link won&rsquo;t be shown again.
+    </div>
+
+    <div class="copy-row">
+      <input id="invite-link-input" class="form-control" value="{{ link }}" readonly />
+      <button id="copy-invite-btn" type="button" class="btn btn-primary">Copy</button>
+    </div>
+
+    <a href="{% url 'documents:editor' document.uuid %}" class="btn btn-secondary">
+      Back to document
+    </a>
+  </div>
+</div>
+
+<script>
+const copyBtn = document.getElementById("copy-invite-btn");
+const linkInput = document.getElementById("invite-link-input");
+if (copyBtn && linkInput) {
+  copyBtn.addEventListener("click", async () => {
+    linkInput.select();
+    try {
+      await navigator.clipboard.writeText(linkInput.value);
+      copyBtn.textContent = "Copied!";
+    } catch (_) {
+      document.execCommand("copy");
+      copyBtn.textContent = "Copied!";
+    }
+    setTimeout(() => { copyBtn.textContent = "Copy"; }, 2000);
+  });
+}
+</script>
+{% endblock %}

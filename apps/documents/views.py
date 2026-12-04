@@ -7,6 +7,8 @@ URL name conventions (must match urls.py):
   documents:delete            POST /documents/<uuid>/delete/
   documents:share             POST /documents/<uuid>/share/
   documents:revoke            POST /documents/<uuid>/share/<username>/revoke/
+  documents:invite_create     POST /documents/<uuid>/invites/create/
+  documents:invite_revoke     POST /documents/<uuid>/invites/<int>/revoke/
   documents:revisions         GET  /documents/<uuid>/revisions/
   documents:create_revision   POST /documents/<uuid>/revisions/create/
   documents:restore_revision  POST /documents/<uuid>/revisions/<int>/restore/
@@ -17,14 +19,18 @@ import json
 import logging
 
 from django.contrib import messages
-from django.contrib.auth import get_user_model
+from django.contrib.auth import get_user_model, login
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied
+from django.db.models import Q
 from django.http import Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
+from django.utils import timezone
+from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
 
-from .models import Document, DocumentPermission, DocumentRevision
+from .models import Document, DocumentInvite, DocumentPermission, DocumentRevision
 from .permissions import (
     get_user_role,
     has_edit_permission,
@@ -33,9 +39,13 @@ from .permissions import (
 )
 from .selectors import get_document_by_uuid, get_revisions_for_document
 from .services import (
+    InviteError,
     create_document,
+    create_invite,
     create_revision,
+    redeem_invite,
     restore_revision,
+    revoke_invite,
     revoke_permission,
     share_document,
     soft_delete_document,
@@ -62,6 +72,7 @@ def document_list(request):
     shared = (
         DocumentPermission.objects.select_related("document__group", "document__owner")
         .filter(user=user, document__is_deleted=False)
+        .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
         .order_by("-document__updated_at")
     )
     return render(
@@ -78,6 +89,8 @@ def document_list(request):
 @require_http_methods(["POST"])
 def document_create(request):
     """Create a new document and redirect to its editor."""
+    if request.user.is_guest:
+        raise PermissionDenied
     title = request.POST.get("title", "Untitled document")[:255]
     document = create_document(owner=request.user, title=title)
     return redirect("documents:editor", doc_uuid=document.uuid)
@@ -99,8 +112,18 @@ def document_detail(request, doc_uuid: str):
         return render(request, "documents/403.html", {"document": document}, status=403)
 
     role = get_user_role(request.user, document)
-    permissions = DocumentPermission.objects.select_related("user").filter(
-        document=document
+    now = timezone.now()
+    permissions = (
+        DocumentPermission.objects.select_related("user")
+        .filter(document=document)
+        .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
+    )
+    invites = (
+        DocumentInvite.objects.filter(
+            document=document, revoked_at__isnull=True, expires_at__gt=now
+        ).order_by("-created_at")
+        if role == "owner"
+        else DocumentInvite.objects.none()
     )
 
     return render(
@@ -112,6 +135,7 @@ def document_detail(request, doc_uuid: str):
             "role": role,
             "can_edit": role in ("owner", "editor"),
             "permissions": permissions,
+            "invites": invites,
         },
     )
 
@@ -187,6 +211,99 @@ def permission_delete(request, doc_uuid: str, username: str):
         messages.error(request, str(e))
 
     return redirect("documents:editor", doc_uuid=doc_uuid)
+
+
+# ---------------------------------------------------------------------------
+# Invitation links (guest & authenticated join)
+# ---------------------------------------------------------------------------
+
+
+@never_cache
+@login_required
+@require_http_methods(["POST"])
+def invite_create(request, doc_uuid: str):
+    """Create a shareable invite link and show the raw URL once (owner only)."""
+    document = _get_owned_document_or_error(request, doc_uuid)
+    try:
+        invite, raw = create_invite(
+            request.user,
+            document,
+            role=request.POST.get("role", "viewer"),
+            ttl_hours=int(request.POST.get("ttl_hours", "24")),
+            max_uses=(
+                int(request.POST["max_uses"]) if request.POST.get("max_uses") else None
+            ),
+            label=request.POST.get("label", ""),
+            request=request,
+        )
+    except (ValueError, PermissionError) as e:
+        messages.error(request, str(e))
+        return redirect("documents:editor", doc_uuid=doc_uuid)
+
+    link = request.build_absolute_uri(reverse("invite", args=[raw]))
+    # Rendered directly (not via session/messages) so raw token isn't stored server-side.
+    resp = render(
+        request,
+        "documents/invite_created.html",
+        {"document": document, "invite": invite, "link": link},
+    )
+    resp["Referrer-Policy"] = "no-referrer"
+    return resp
+
+
+@login_required
+@require_http_methods(["POST"])
+def invite_revoke(request, doc_uuid: str, invite_id: int):
+    """Revoke an invite link and drop active sessions created from it (owner only)."""
+    document = _get_owned_document_or_error(request, doc_uuid)
+    invite = get_object_or_404(DocumentInvite, pk=invite_id, document=document)
+    revoke_invite(request.user, invite, request=request)
+    messages.success(request, "Invitation revoked.")
+    return redirect("documents:editor", doc_uuid=doc_uuid)
+
+
+@never_cache
+@require_http_methods(["GET", "POST"])
+def invite_landing(request, token: str):
+    """Landing page for /invite/<token>/. GET previews only; POST redeems."""
+    invite = (
+        DocumentInvite.objects.select_related("document__group")
+        .filter(token_hash=DocumentInvite.hash_token(token))
+        .first()
+    )
+    usable = bool(invite and invite.is_usable())
+
+    def render_page(status=200):
+        resp = render(
+            request,
+            "invites/landing.html",
+            {"invite": invite if usable else None},
+            status=status,
+        )
+        resp["Referrer-Policy"] = "no-referrer"
+        return resp
+
+    if request.method == "GET":  # GET must never consume the link
+        return render_page(200 if usable else 404)
+
+    try:
+        user, _perm, invite = redeem_invite(
+            token,
+            user=request.user if request.user.is_authenticated else None,
+            display_name=request.POST.get("display_name", ""),
+            request=request,
+        )
+    except InviteError:
+        usable = False
+        return render_page(404)
+
+    if not request.user.is_authenticated:
+        login(
+            request, user, backend="django.contrib.auth.backends.ModelBackend"
+        )  # rotates session key
+        left = int((invite.expires_at - timezone.now()).total_seconds())
+        request.session.set_expiry(max(60, min(8 * 3600, left)))
+    return redirect("documents:editor", doc_uuid=invite.document.uuid)
 
 
 # ---------------------------------------------------------------------------

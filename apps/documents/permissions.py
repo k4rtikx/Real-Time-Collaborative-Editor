@@ -18,6 +18,9 @@ if TYPE_CHECKING:
 
     User = get_user_model()
 
+from django.db.models import Q
+from django.utils import timezone
+
 from .models import DocumentPermission
 
 logger = logging.getLogger(__name__)
@@ -37,12 +40,13 @@ def get_user_role(user, document: "Document") -> str | None:
         'viewer' — user has viewer permission
         None     — user has no access
     """
-    if not user or not user.is_authenticated:
+    if not user or not user.is_authenticated or not user.is_active:
         return None
     if document.owner_id == user.id:
         return ROLE_OWNER
     perm = (
         DocumentPermission.objects.filter(document=document, user=user)
+        .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
         .values_list("role", flat=True)
         .first()
     )

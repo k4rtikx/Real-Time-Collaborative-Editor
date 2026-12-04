@@ -8,18 +8,20 @@ and emit audit events. They must not contain presentation logic.
 from __future__ import annotations
 
 import logging
+import secrets
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
+from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
 
 from apps.audit.services import log_event
 
-from .models import Document, DocumentPermission, DocumentRevision
+from .models import Document, DocumentInvite, DocumentPermission, DocumentRevision
+from .realtime import notify_access_changed, notify_document_closed
 
 if TYPE_CHECKING:
-    from django.contrib.auth import get_user_model
-
     User = get_user_model()
 
 logger = logging.getLogger(__name__)
@@ -87,8 +89,15 @@ def share_document(
     perm, created = DocumentPermission.objects.update_or_create(
         document=document,
         user=target_user,
-        defaults={"role": role, "granted_by": owner},
+        defaults={
+            "role": role,
+            "granted_by": owner,
+            "invite": None,
+            "expires_at": None,
+        },
     )
+    if not created:
+        notify_access_changed(document, target_user.id)
 
     action = "permission.granted" if created else "permission.updated"
     log_event(
@@ -126,6 +135,7 @@ def revoke_permission(owner, document: Document, target_user, request=None) -> N
     ).delete()
 
     if deleted_count > 0:
+        notify_access_changed(document, target_user.id)
         log_event(
             event_type="permission.revoked",
             actor=owner,
@@ -154,6 +164,7 @@ def soft_delete_document(owner, document: Document, request=None) -> None:
     document.is_deleted = True
     document.deleted_at = timezone.now()
     document.save(update_fields=["is_deleted", "deleted_at"])
+    notify_document_closed(document)
 
     log_event(
         event_type="document.deleted",
@@ -247,3 +258,148 @@ def _get_ip(request) -> str | None:
     if x_forwarded:
         return x_forwarded.split(",")[0].strip()
     return request.META.get("REMOTE_ADDR")
+
+
+# ---------------------------------------------------------------------------
+# Invitation links (guest & authenticated join links)
+# ---------------------------------------------------------------------------
+
+INVITE_MAX_HOURS = 30 * 24
+
+
+class InviteError(Exception):
+    """Deliberately generic: never reveal whether a token existed, expired, or was revoked."""
+
+
+def create_invite(
+    owner,
+    document: Document,
+    role: str,
+    ttl_hours: int,
+    max_uses: int | None = None,
+    label: str = "",
+    request=None,
+) -> tuple[DocumentInvite, str]:
+    """Create a shareable invite link. Returns (DocumentInvite, raw_token)."""
+    from .permissions import has_owner_permission
+
+    if not has_owner_permission(owner, document):
+        raise PermissionError("Only the document owner can create invitations.")
+    if role not in (DocumentPermission.ROLE_EDITOR, DocumentPermission.ROLE_VIEWER):
+        raise ValueError("Invalid role.")
+    if not 1 <= ttl_hours <= INVITE_MAX_HOURS:
+        raise ValueError("Expiry must be between 1 hour and 30 days.")
+    if max_uses is not None and max_uses < 1:
+        raise ValueError("Max uses must be at least 1.")
+
+    raw = secrets.token_urlsafe(32)
+    invite = DocumentInvite.objects.create(
+        document=document,
+        token_hash=DocumentInvite.hash_token(raw),
+        role=role,
+        created_by=owner,
+        expires_at=timezone.now() + timedelta(hours=ttl_hours),
+        max_uses=max_uses,
+        label=label[:100],
+    )
+    log_event(
+        "invite.created",
+        actor=owner,
+        document=document,
+        ip_address=_get_ip(request),
+        metadata={
+            "invite_id": invite.id,
+            "role": role,
+            "expires_at": invite.expires_at.isoformat(),
+            "max_uses": max_uses,
+        },
+    )
+    return invite, raw  # raw token is shown to the owner once and never stored
+
+
+def redeem_invite(
+    raw_token: str,
+    user=None,
+    display_name: str = "",
+    request=None,
+) -> tuple[object, DocumentPermission | None, DocumentInvite]:
+    """
+    Redeem an invite token. Returns (user, permission_or_None, invite).
+    If unauthenticated, creates a guest User with an unusable password.
+    """
+    UserModel = get_user_model()
+    with transaction.atomic():
+        invite = (
+            DocumentInvite.objects.select_for_update()
+            .select_related("document__group")
+            .filter(token_hash=DocumentInvite.hash_token(raw_token))
+            .first()
+        )
+        if invite is None or not invite.is_usable():
+            raise InviteError("This invitation link is invalid or has expired.")
+
+        if user is None or not user.is_authenticated:
+            user = UserModel(
+                username=f"guest-{secrets.token_hex(6)}",
+                is_guest=True,
+                first_name=display_name.strip()[:30],
+            )
+            user.set_unusable_password()
+            user.save()
+
+        document = invite.document
+        if document.owner_id == user.id:
+            return user, None, invite
+
+        existing = DocumentPermission.objects.filter(
+            document=document, user=user
+        ).first()
+        if existing and existing.invite_id is None:
+            return user, existing, invite  # direct grant always wins; never downgrade
+
+        perm, created = DocumentPermission.objects.update_or_create(
+            document=document,
+            user=user,
+            defaults={
+                "role": invite.role,
+                "granted_by": invite.created_by,
+                "invite": invite,
+                "expires_at": invite.expires_at,
+            },
+        )
+        if created:
+            invite.use_count += 1
+            invite.save(update_fields=["use_count"])
+        else:
+            notify_access_changed(document, user.id)
+
+    log_event(
+        "invite.redeemed",
+        actor=user,
+        document=document,
+        ip_address=_get_ip(request),
+        metadata={"invite_id": invite.id, "role": invite.role, "guest": user.is_guest},
+    )
+    return user, perm, invite
+
+
+def revoke_invite(owner, invite: DocumentInvite, request=None) -> None:
+    """Revoke an invite, delete its granted permissions, and drop live guest sockets."""
+    from .permissions import has_owner_permission
+
+    if not has_owner_permission(owner, invite.document):
+        raise PermissionError("Only the document owner can revoke invitations.")
+    with transaction.atomic():
+        invite.revoked_at = timezone.now()
+        invite.save(update_fields=["revoked_at"])
+        user_ids = list(invite.permissions.values_list("user_id", flat=True))
+        invite.permissions.all().delete()
+        for uid in user_ids:
+            notify_access_changed(invite.document, uid)
+    log_event(
+        "invite.revoked",
+        actor=owner,
+        document=invite.document,
+        ip_address=_get_ip(request),
+        metadata={"invite_id": invite.id},
+    )

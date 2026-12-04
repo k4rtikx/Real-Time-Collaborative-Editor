@@ -60,13 +60,17 @@ class PresenceManager:
         presence_key = PRESENCE_KEY.format(doc_id=doc_id)
         data_key = PRESENCE_DATA_KEY.format(doc_id=doc_id, conn_id=conn_id)
 
+        display_name = (
+            user.get_full_name() if hasattr(user, "get_full_name") else ""
+        ) or user.username
+
         async with self._redis.pipeline(transaction=True) as pipe:
             pipe.zadd(presence_key, {conn_id: now})
             pipe.hset(
                 data_key,
                 mapping={
                     "user_id": str(user.id),
-                    "username": user.username,
+                    "username": display_name,
                     "color": _user_color(user.id),
                     "connected_at": str(now),
                 },
@@ -80,7 +84,7 @@ class PresenceManager:
             extra={
                 "doc_id": doc_id,
                 "conn_id": conn_id,
-                "user": user.username,
+                "user": display_name,
                 "count": count,
             },
         )

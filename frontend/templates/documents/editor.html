@@ -195,7 +195,7 @@
         <div id="user-list" class="user-list">
           <div class="user-item">
             <span class="user-dot"></span>
-            <span class="user-name user-me">{{ request.user.username }} (you)</span>
+            <span class="user-name user-me">{{ request.user.get_full_name|default:request.user.username }} (you)</span>
           </div>
         </div>
       </div>
@@ -219,15 +219,51 @@
           <h3 style="margin-bottom:.6rem;">Shared with</h3>
           {% for perm in permissions %}
           <div class="user-item" style="justify-content:space-between; margin-bottom:.4rem;">
-            <span class="user-name">{{ perm.user.username }} ({{ perm.role }})</span>
+            <span class="user-name">{{ perm.user.get_full_name|default:perm.user.username }} ({{ perm.role }})</span>
             <form method="post" action="{% url 'documents:revoke' document.uuid perm.user.username %}">
               {% csrf_token %}
-              <button class="btn btn-danger btn-sm" type="submit" title="Revoke">âœ•</button>
+              <button class="btn btn-danger btn-sm" type="submit" title="Revoke">✕</button>
             </form>
           </div>
           {% endfor %}
         </div>
         {% endif %}
+
+        <div style="margin-top:1.25rem; padding-top:1rem; border-top:1px solid var(--border);">
+          <h3 style="margin-bottom:.6rem;">Invite link</h3>
+          <form class="share-form" method="post" action="{% url 'documents:invite_create' document.uuid %}">
+            {% csrf_token %}
+            <select name="role" class="form-control">
+              <option value="viewer" selected>Viewer</option>
+              <option value="editor">Editor</option>
+            </select>
+            <select name="ttl_hours" class="form-control">
+              <option value="1">Expires in 1 hour</option>
+              <option value="24" selected>Expires in 24 hours</option>
+              <option value="168">Expires in 7 days</option>
+              <option value="720">Expires in 30 days</option>
+            </select>
+            <input name="max_uses" type="number" min="1" class="form-control" placeholder="Max uses (optional)" />
+            <input name="label" maxlength="100" class="form-control" placeholder="Label (optional)" />
+            <button type="submit" class="btn btn-secondary">Create invite link</button>
+          </form>
+
+          {% if invites %}
+          <div style="margin-top:.85rem;">
+            {% for inv in invites %}
+            <div class="user-item" style="justify-content:space-between; margin-bottom:.4rem;">
+              <span class="user-name" title="Expires {{ inv.expires_at|date:'Y-m-d H:i' }} UTC">
+                {{ inv.label|default:inv.role|title }} ({{ inv.role }}{% if inv.max_uses %}, {{ inv.use_count }}/{{ inv.max_uses }}{% endif %})
+              </span>
+              <form method="post" action="{% url 'documents:invite_revoke' document.uuid inv.id %}">
+                {% csrf_token %}
+                <button class="btn btn-danger btn-sm" type="submit" title="Revoke invite">✕</button>
+              </form>
+            </div>
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
       </div>
       {% endif %}
     </aside>
@@ -245,8 +281,9 @@
 //   byte 3 = MSG_AWARENESS : cursor/selection metadata               //
 //   byte 4 = MSG_PERSISTED : server persisted state vector (save ack)//
 // ================================================================== //
-const DOC_UUID     = "{{ document.uuid }}";
-const CURRENT_USER = "{{ request.user.username|escapejs }}";
+const DOC_UUID        = "{{ document.uuid }}";
+const CURRENT_USER    = "{{ request.user.username|escapejs }}";
+const CURRENT_USER_ID = "{{ request.user.id }}";
 const CAN_EDIT     = {% if role != "viewer" %}true{% else %}false{% endif %};
 const WS_SCHEME    = location.protocol === "https:" ? "wss" : "ws";
 const WS_URL       = `${WS_SCHEME}://${location.host}/ws/documents/${DOC_UUID}/`;
@@ -323,6 +360,9 @@ class IdbPersistence {
     store.clear();
     store.add(Y.encodeStateAsUpdate(this.doc));
     this.count = 1;
+  }
+  destroy() {
+    try { if (this.db) this.db.close(); this.db = null; indexedDB.deleteDatabase(this.name); } catch (_) {}
   }
 }
 // Keyed by doc AND user so a shared browser doesn't leak content between accounts.
@@ -407,6 +447,7 @@ function handleTextMessage(evt) {
     const data = JSON.parse(evt.data);
     if (data.type === "presence") renderPresence(data.users);
     else if (data.type === "persist_failed") { sync.persistFailed = true; scheduleRender(); }
+    else if (data.type === "role_changed") location.reload();
   } catch (_) {}
 }
 
@@ -461,7 +502,13 @@ function connect() {
     sync.handshakeDone = false;
     const fatal = { 4001: "Not authenticated \u2014 please log in",
                     4003: "Access denied", 4004: "Document not found" }[evt.code];
-    if (fatal) { sync.fatal = fatal; renderStatus(); return; }
+    if (fatal) {
+      sync.fatal = fatal;
+      quill.disable();
+      if (idb) idb.destroy();
+      renderStatus();
+      return;
+    }
     renderStatus();
     scheduleReconnect();
   });
@@ -502,7 +549,7 @@ function renderPresence(users) {
     dot.className = "user-dot";
     dot.style.background = u.color || "#6fe0a0";
     const name = document.createElement("span");
-    const isMe = u.username === CURRENT_USER;
+    const isMe = u.user_id ? u.user_id === CURRENT_USER_ID : u.username === CURRENT_USER;
     name.className = "user-name" + (isMe ? " user-me" : "");
     name.textContent = u.username + (isMe ? " (you)" : "");
     row.append(dot, name);

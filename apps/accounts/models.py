@@ -1,6 +1,7 @@
 """Custom User model using AbstractUser for forward compatibility."""
 
 from django.contrib.auth.models import AbstractUser
+from django.db import models
 
 
 class User(AbstractUser):
@@ -10,9 +11,9 @@ class User(AbstractUser):
     Inherits all fields from AbstractUser (username, email, password, etc.).
     Using AbstractUser instead of the built-in User allows adding profile
     fields in future migrations without replacing the auth model.
-
-    No extra fields are added in V1.
     """
+
+    is_guest = models.BooleanField(default=False)
 
     class Meta:
         db_table = "accounts_user"
